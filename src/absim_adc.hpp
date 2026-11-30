@@ -81,16 +81,8 @@ ARDENS_FORCEINLINE void atmega32u4_t::update_adc()
         return;
     }
 
-	uint32_t adcsrb = data[reg::addr::ADCSRB];
 	uint32_t admux = data[reg::addr::ADMUX];
-
-	uint32_t mux = (admux &
-        (reg::bit::ADMUX::MUX0 |
-        reg::bit::ADMUX::MUX1 |
-        reg::bit::ADMUX::MUX2 |
-        reg::bit::ADMUX::MUX3 |
-        reg::bit::ADMUX::MUX4)) |
-        (adcsrb & reg::bit::ADCSRB::MUX5);
+	uint32_t mux = adc_mux();
 
 	for(uint32_t i = 0; i < tcycles; ++i)
 	{

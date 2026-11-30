@@ -114,40 +114,47 @@ ARDENS_FORCEINLINE static void process_wgm8(
         top = std::max<uint32_t>(3, top);
 }
 
+template<bool Second = false>
 ARDENS_FORCEINLINE static uint32_t timer0_wgm(atmega32u4_t const& cpu)
 {
-    uint32_t tccr0a = cpu.data[reg::addr::TCCR0A];
-    uint32_t tccr0b = cpu.data[reg::addr::TCCR0B];
+    uint32_t tccr0a = cpu.data[(Second ? reg::addr::TCCR2A : reg::addr::TCCR0A)];
+    uint32_t tccr0b = cpu.data[(Second ? reg::addr::TCCR2B : reg::addr::TCCR0B)];
     return (tccr0a & 0x3) | ((tccr0b >> 1) & 0x4);
 }
 
+template<bool Second = false>
 ARDENS_FORCEINLINE static bool timer0_powered(atmega32u4_t const& cpu)
 {
-    return (cpu.data[reg::addr::PRR0] & reg::bit::PRR0::PRTIM0) == 0;
+    return (cpu.data[reg::addr::PRR0] & (Second ? 0x40 : reg::bit::PRR0::PRTIM0)) == 0;
 }
 
+template<bool Second = false>
 ARDENS_FORCEINLINE static bool timer0_running(atmega32u4_t const& cpu)
 {
-    return timer0_powered(cpu) && !sync_tsm(cpu) && cpu.timer0.divider != 0;
+    return timer0_powered<Second>(cpu) && !sync_tsm(cpu) &&
+        (!Second || !(cpu.data[reg::addr::ASSR] & 0x20)) &&
+        (Second ? cpu.timer2 : cpu.timer0).divider != 0;
 }
 
+template<bool Second = false>
 static void timer0_refresh_config(atmega32u4_t& cpu, bool force_active)
 {
-    auto& timer = cpu.timer0;
+    auto& timer = (Second ? cpu.timer2 : cpu.timer0);
     uint32_t old_divider = timer.divider;
-    uint32_t cs = cpu.data[reg::addr::TCCR0B] & 0x7;
-    uint32_t wgm = timer0_wgm(cpu);
+    uint32_t cs = cpu.data[(Second ? reg::addr::TCCR2B : reg::addr::TCCR0B)] & 0x7;
+    uint32_t wgm = timer0_wgm<Second>(cpu);
     uint32_t wgm_mask = 1u << wgm;
 
-    timer.divider = get_sync_divider(cs);
-    timer.ocrNa_buffer = cpu.data[reg::addr::OCR0A];
-    timer.ocrNb_buffer = cpu.data[reg::addr::OCR0B];
+    static constexpr uint32_t DIVIDERS2[] = {0, 1, 8, 32, 64, 128, 256, 1024};
+    timer.divider = Second ? DIVIDERS2[cs] : get_sync_divider(cs);
+    timer.ocrNa_buffer = cpu.data[(Second ? reg::addr::OCR2A : reg::addr::OCR0A)];
+    timer.ocrNb_buffer = cpu.data[(Second ? reg::addr::OCR2B : reg::addr::OCR0B)];
     timer.update_ocrN_at_top = (wgm_mask & 0xaa) != 0;
     timer.phase_correct = (wgm_mask & 0x22) != 0;
     timer.fast_pwm = (wgm_mask & 0x88) != 0;
 
     bool immediate = (wgm_mask & 0x55) != 0;
-    bool stopped = !timer0_powered(cpu) || timer.divider == 0;
+    bool stopped = !timer0_powered<Second>(cpu) || timer.divider == 0;
     if(force_active || old_divider == 0 || stopped || immediate)
     {
         timer.ocrNa = timer.ocrNa_buffer;
@@ -183,9 +190,38 @@ ARDENS_FORCEINLINE static void set_pinb7(atmega32u4_t& cpu)
     cpu.data[reg::addr::PINB] |= reg::bit::PINB::PINB7;
 }
 
+ARDENS_FORCEINLINE static void apply_compare_latch(bool& latch, unsigned com)
+{
+    if(com == 1) latch = !latch;
+    if(com == 2) latch = false;
+    if(com == 3) latch = true;
+}
+
+template<bool Second = false>
+ARDENS_FORCEINLINE static void timer0_force_oc0b(atmega32u4_t& cpu)
+{
+    if(!cpu.is_328p()) return;
+    auto& t = Second ? cpu.timer2 : cpu.timer0;
+    if(!t.phase_correct && !t.fast_pwm)
+        apply_compare_latch(t.ocB, (cpu.data[Second ? reg::addr::TCCR2A : reg::addr::TCCR0A] >> 4) & 3);
+}
+
+template<bool Second = false>
 ARDENS_FORCEINLINE static void timer0_apply_oc0a(atmega32u4_t& cpu)
 {
-    switch(cpu.data[reg::addr::TCCR0A] >> 6)
+    if(cpu.is_328p())
+    {
+        auto& t = Second ? cpu.timer2 : cpu.timer0;
+        if(!t.phase_correct && !t.fast_pwm)
+        {
+            unsigned com = cpu.data[Second ? reg::addr::TCCR2A : reg::addr::TCCR0A] >> 6;
+            if(com == 1) t.ocA = !t.ocA;
+            if(com == 2) t.ocA = false;
+            if(com == 3) t.ocA = true;
+        }
+        return;
+    }
+    switch(cpu.data[(Second ? reg::addr::TCCR2A : reg::addr::TCCR0A)] >> 6)
     {
     case 1: toggle_pinb7(cpu); break;
     case 2: clear_pinb7(cpu); break;
@@ -194,10 +230,11 @@ ARDENS_FORCEINLINE static void timer0_apply_oc0a(atmega32u4_t& cpu)
     }
 }
 
+template<bool Second = false>
 ARDENS_FORCEINLINE static void timer0_tick_compare_blocked(
     atmega32u4_t& cpu, uint8_t& tifr)
 {
-    auto& timer = cpu.timer0;
+    auto& timer = (Second ? cpu.timer2 : cpu.timer0);
     uint32_t tcnt = timer.tcnt;
 
     if(timer.count_down)
@@ -232,14 +269,15 @@ ARDENS_FORCEINLINE static void timer0_tick_compare_blocked(
     timer.tcnt = tcnt & 0xff;
 }
 
+template<bool Second = false>
 static void timer0_advance_ticks(atmega32u4_t& cpu, uint64_t ticks)
 {
-    auto& timer = cpu.timer0;
+    auto& timer = (Second ? cpu.timer2 : cpu.timer0);
     uint8_t tifr = 0;
 
     if(timer.compare_block_next_tick && ticks != 0)
     {
-        timer0_tick_compare_blocked(cpu, tifr);
+        timer0_tick_compare_blocked<Second>(cpu, tifr);
         timer.compare_block_next_tick = false;
         --ticks;
     }
@@ -298,29 +336,40 @@ static void timer0_advance_ticks(atmega32u4_t& cpu, uint64_t ticks)
                 {
                     timer.ocrNa = ocrNa = timer.ocrNa_buffer;
                     timer.ocrNb = ocrNb = timer.ocrNb_buffer;
-                    process_wgm8(timer0_wgm(cpu), timer.top, timer.tov, ocrNa);
+                    process_wgm8(timer0_wgm<Second>(cpu), timer.top, timer.tov, ocrNa);
                     top = timer.top;
                 }
             }
         }
         if(tcnt == ocrNa)
         {
-            timer0_apply_oc0a(cpu);
+            timer0_apply_oc0a<Second>(cpu);
             tifr |= reg::bit::TIFR0::OCF0A;
         }
-        if(tcnt == ocrNb) tifr |= reg::bit::TIFR0::OCF0B;
+        if(tcnt == ocrNb)
+        {
+            tifr |= reg::bit::TIFR0::OCF0B;
+            if(cpu.is_328p() && !timer.phase_correct && !timer.fast_pwm)
+            {
+                unsigned com = (cpu.data[Second ? reg::addr::TCCR2A : reg::addr::TCCR0A] >> 4) & 3;
+                if(com == 1) timer.ocB = !timer.ocB;
+                if(com == 2) timer.ocB = false;
+                if(com == 3) timer.ocB = true;
+            }
+        }
     }
 
     timer.tcnt = tcnt & 0xff;
     timer.count_down = count_down;
-    cpu.data[reg::addr::TCNT0] = uint8_t(timer.tcnt);
-    set_timer_flags(cpu, reg::addr::TIFR0, tifr);
+    cpu.data[(Second ? reg::addr::TCNT2 : reg::addr::TCNT0)] = uint8_t(timer.tcnt);
+    set_timer_flags(cpu, (Second ? reg::addr::TIFR2 : reg::addr::TIFR0), tifr);
 }
 
+template<bool Second = false>
 static uint64_t timer0_next_ticks(atmega32u4_t const& cpu)
 {
-    auto const& timer = cpu.timer0;
-    if(!timer0_running(cpu))
+    auto const& timer = (Second ? cpu.timer2 : cpu.timer0);
+    if(!timer0_running<Second>(cpu))
         return UINT64_MAX;
     if(timer.compare_block_next_tick)
         return 1;
@@ -624,9 +673,19 @@ static void timer16_advance_ticks(
             if(com3a == 2) clear_portc6(cpu);
             if(com3a == 3) set_portc6(cpu);
         }
+        if(cpu.is_328p() && !timer.phase_correct && !timer.fast_pwm)
+        {
+            auto apply = [](bool& latch, unsigned com) {
+                if(com == 1) latch = !latch;
+                if(com == 2) latch = false;
+                if(com == 3) latch = true;
+            };
+            if(tcnt == ocrNa) apply(timer.ocA, cpu.data[timer.base_addr] >> 6);
+            if(tcnt == ocrNb) apply(timer.ocB, (cpu.data[timer.base_addr] >> 4) & 3);
+        }
         if(tcnt == ocrNa) compare_flags |= reg::bit::TIFR1::OCF1A;
         if(tcnt == ocrNb) compare_flags |= reg::bit::TIFR1::OCF1B;
-        if(tcnt == ocrNc) compare_flags |= reg::bit::TIFR1::OCF1C;
+        if(!cpu.is_328p() && tcnt == ocrNc) compare_flags |= reg::bit::TIFR1::OCF1C;
         if(reached_phase_bottom)
             timer.delayed_tifr_flags |= compare_flags | reg::bit::TIFR1::TOV1;
         else
@@ -680,7 +739,8 @@ static void sync_refresh_configs(atmega32u4_t& cpu, bool force_active)
 {
     timer0_refresh_config(cpu, force_active);
     timer16_refresh_config(cpu, cpu.timer1, force_active);
-    timer16_refresh_config(cpu, cpu.timer3, force_active);
+    if(cpu.is_328p()) timer0_refresh_config<true>(cpu, force_active);
+    else timer16_refresh_config(cpu, cpu.timer3, force_active);
 }
 
 static void sync_reschedule(atmega32u4_t& cpu)
@@ -706,7 +766,7 @@ static void sync_reschedule(atmega32u4_t& cpu)
         next = std::min(next, cpu.timer1.next_update_cycle);
     }
 
-    uint64_t ticks3 = timer16_next_ticks(cpu, cpu.timer3);
+    uint64_t ticks3 = cpu.is_328p() ? UINT64_MAX : timer16_next_ticks(cpu, cpu.timer3);
     cpu.timer3.next_update_cycle = UINT64_MAX;
     if(ticks3 != UINT64_MAX)
     {
@@ -715,6 +775,17 @@ static void sync_reschedule(atmega32u4_t& cpu)
         next = std::min(next, cpu.timer3.next_update_cycle);
     }
 
+    if(cpu.is_328p())
+    {
+        uint64_t ticks2 = timer0_next_ticks<true>(cpu);
+        cpu.timer2.next_update_cycle = UINT64_MAX;
+        if(ticks2 != UINT64_MAX)
+        {
+            uint64_t cycles = cycles_until_sync_ticks(cpu.timer2_prescaler_cycle, cpu.timer2.divider, ticks2);
+            cpu.timer2.next_update_cycle = cpu.timer_sync.prev_update_cycle + cycles;
+            next = std::min(next, cpu.timer2.next_update_cycle);
+        }
+    }
     cpu.timer_sync.next_update_cycle = next;
     cpu.peripheral_queue.reschedule(next, PQ_TIMER_SYNC);
 }
@@ -730,7 +801,7 @@ static void sync_advance_to(atmega32u4_t& cpu, uint64_t target_cycle)
     bool any_running =
         timer0_running(cpu) ||
         timer16_running(cpu, cpu.timer1) ||
-        timer16_running(cpu, cpu.timer3);
+        (!cpu.is_328p() && timer16_running(cpu, cpu.timer3));
 
     if(!sync_tsm(cpu) && any_running)
     {
@@ -741,7 +812,7 @@ static void sync_advance_to(atmega32u4_t& cpu, uint64_t target_cycle)
             timer16_advance_ticks(
                 cpu, cpu.timer1,
                 ticks_from_sync_cycles(phase, cycles, cpu.timer1.divider));
-        if(timer16_running(cpu, cpu.timer3))
+        if(!cpu.is_328p() && timer16_running(cpu, cpu.timer3))
             timer16_advance_ticks(
                 cpu, cpu.timer3,
                 ticks_from_sync_cycles(phase, cycles, cpu.timer3.divider));
@@ -754,6 +825,13 @@ static void sync_advance_to(atmega32u4_t& cpu, uint64_t target_cycle)
         cpu.timer_sync.prescaler_cycle = 0;
     }
 
+    if(cpu.is_328p())
+    {
+        if(timer0_running<true>(cpu))
+            timer0_advance_ticks<true>(cpu, ticks_from_sync_cycles(cpu.timer2_prescaler_cycle, cycles, cpu.timer2.divider));
+        if(sync_tsm(cpu)) cpu.timer2_prescaler_cycle = 0;
+        else cpu.timer2_prescaler_cycle = uint32_t((cpu.timer2_prescaler_cycle + cycles) % SYNC_PRESCALER_PERIOD);
+    }
     cpu.timer_sync.prev_update_cycle = target_cycle;
 }
 
@@ -791,6 +869,8 @@ void atmega32u4_t::timer0_handle_st_regs(atmega32u4_t& cpu, uint16_t ptr, uint8_
     {
         if(x & reg::bit::TCCR0B::FOC0A)
             timer0_apply_oc0a(cpu);
+        if(x & reg::bit::TCCR0B::FOC0B)
+            timer0_force_oc0b(cpu);
         x &= ~(reg::bit::TCCR0B::FOC0A | reg::bit::TCCR0B::FOC0B);
     }
     cpu.data[ptr] = x;
@@ -820,6 +900,36 @@ void atmega32u4_t::timer0_handle_st_tcnt(atmega32u4_t& cpu, uint16_t ptr, uint8_
     cpu.timer0.compare_block_next_tick = timer0_running(cpu);
     sync_refresh_configs(cpu, false);
     sync_reschedule(cpu);
+}
+
+void atmega32u4_t::timer2_handle_st_regs(atmega32u4_t& cpu, uint16_t ptr, uint8_t x)
+{
+    sync_write_barrier(cpu);
+    if(ptr == reg::addr::TCCR2B)
+    {
+        if(x & 0x80) timer0_apply_oc0a<true>(cpu);
+        if(x & 0x40) timer0_force_oc0b<true>(cpu);
+        x &= 0x0f; // FOC2A/FOC2B are strobes.
+    }
+    cpu.data[ptr] = x;
+    sync_refresh_configs(cpu, false);
+    sync_reschedule(cpu);
+}
+
+void atmega32u4_t::timer2_handle_st_tcnt(atmega32u4_t& cpu, uint16_t ptr, uint8_t x)
+{
+    sync_write_barrier(cpu);
+    cpu.data[ptr] = x;
+    cpu.timer2.tcnt = x;
+    cpu.timer2.compare_block_next_tick = timer0_running<true>(cpu);
+    sync_refresh_configs(cpu, false);
+    sync_reschedule(cpu);
+}
+
+void atmega32u4_t::timer2_handle_st_tifr(atmega32u4_t& cpu, uint16_t ptr, uint8_t x)
+{
+    cpu.data[ptr] &= ~x;
+    cpu.schedule_interrupt_check();
 }
 
 static void timer16_handle_st_regs(
@@ -854,6 +964,12 @@ static void timer16_handle_st_regs(
 
     if(ptr == timer.base_addr + 0x2)
     {
+        if(cpu.is_328p() && !timer.phase_correct && !timer.fast_pwm)
+        {
+            unsigned com = cpu.data[timer.base_addr];
+            if(x & 0x80) apply_compare_latch(timer.ocA, com >> 6);
+            if(x & 0x40) apply_compare_latch(timer.ocB, (com >> 4) & 3);
+        }
         if(&timer == &cpu.timer3 && (x & reg::bit::TCCR3C::FOC3A))
         {
             bool was_high = (cpu.data[reg::addr::PINC] & reg::bit::PINC::PINC6) != 0;
@@ -1458,6 +1574,8 @@ void atmega32u4_t::st_handle_gtccr(atmega32u4_t& cpu, uint16_t ptr, uint8_t x)
     sync_write_barrier(cpu);
     if(x & (reg::bit::GTCCR::PSRSYNC | reg::bit::GTCCR::TSM))
         cpu.timer_sync.prescaler_cycle = 0;
+    if(cpu.is_328p() && (x & (reg::bit::GTCCR::PSRASY | reg::bit::GTCCR::TSM)))
+        cpu.timer2_prescaler_cycle = 0;
     cpu.data[reg::addr::GTCCR] = x & reg::bit::GTCCR::TSM;
     sync_refresh_configs(cpu, false);
     sync_reschedule(cpu);

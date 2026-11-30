@@ -610,7 +610,7 @@ uint32_t instr_lpm(atmega32u4_t& cpu, avr_instr_t i)
             {
             case 0x0000: res = 0x1e; break;
             case 0x0002: res = 0x95; break;
-            case 0x0004: res = 0x87; break;
+            case 0x0004: res = cpu.is_328p() ? 0x0f : 0x87; break;
             case 0x0001: res = 0x6d; break;
             default:
                 break;
@@ -1040,6 +1040,7 @@ ARDENS_FORCEINLINE static void write_io_bit(atmega32u4_t& cpu, avr_instr_t i, bo
     case reg::addr::PINF:
     case reg::addr::TIFR0:
     case reg::addr::TIFR1:
+    case reg::addr::TIFR2:
     case reg::addr::TIFR3:
     case reg::addr::TIFR4:
     case reg::addr::PCIFR:
