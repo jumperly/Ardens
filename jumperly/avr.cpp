@@ -34,7 +34,7 @@ struct Avr {
     enum Bus : uint32_t { NONE, I2C, SPI, ADC, RESET };
     atmega32u4_t cpu{};
     std::array<uint8_t,31> inputs{};
-    std::array<int32_t,10> analog_mv{};
+    std::array<int32_t,15> analog_mv{};
     uint8_t last_pinb = 0, last_pinc = 0, last_pind = 0, last_pine = 0;
     size_t serial_pos = 0;
     std::deque<uint16_t> uart_tx, uart_rx;
@@ -61,6 +61,10 @@ struct Avr {
     explicit Avr(avr_device_t device = avr_device_t::atmega32u4) {
         cpu.device = device;
         inputs.fill(2);
+        // Leonardo PB0/SS is wired to the active-low RX LED, not a header.
+        // Its passive LED/resistor path holds it high when no firmware output
+        // drives it. It is not a routable circuit GPIO or a slave-select net.
+        if(!cpu.is_328p()) inputs[17] = 1;
         analog_mv.fill(-1);
         cpu.fuse_lo = 0xff;
         cpu.fuse_hi = cpu.is_328p() ? 0xdf : 0xd9; // Direct application reset.
@@ -156,18 +160,8 @@ struct Avr {
             default: break;
             }
         } else if(type == PQ_ADC && cpu.adc_busy && ready != ADC) {
-            if(cpu.is_328p()) {
-                if(!cpu.adc328p_sampled)
-                    request(ADC, cpu.adc328p_admux & 15, cpu.adc328p_admux >> 6);
-                return pending == NONE;
-            }
-            uint32_t prescaler = std::max(2u, 1u << (cpu.data[addr::ADCSRA] & 7));
-            uint32_t elapsed = uint32_t(cpu.cycle_count - cpu.adc_prev_cycle);
-            uint32_t ticks = (cpu.adc_prescaler_cycle + elapsed) / prescaler;
-            if(cpu.adc_cycle + ticks >= 13) {
-                uint32_t mux = cpu.adc_mux();
-                request(ADC, mux, cpu.data[addr::ADMUX] >> 6);
-            }
+            if(!cpu.adc328p_sampled)
+                request(ADC, cpu.adc_latched_mux, cpu.adc328p_admux >> 6);
         }
         return pending == NONE;
     }
@@ -221,50 +215,51 @@ struct Avr {
         };
         cpu.st_handlers[cpu.uart_base() + 1] = [](atmega32u4_t& c,uint16_t p,uint8_t v) {
             auto& a = *static_cast<Avr*>(c.jumperly_owner);
-            if(c.is_328p()) v = (v & ~2) | (c.data[p] & 2); // RXB8 is read-only
+            v = (v & ~2) | (c.data[p] & 2); // RXB8 is read-only
             c.data[p] = v;
             if(!(v & 0x10)) {
                 a.uart_rx.clear();
                 a.uart_rx_fifo.clear();
                 a.uart_rx_shift = -1;
-                c.data[c.uart_base()] &= ~(c.is_328p() ? 0x9c : 0x98);
+                c.data[c.uart_base()] &= ~0x9c;
             }
             c.schedule_interrupt_check();
         };
         cpu.st_handlers[cpu.uart_base() + 6] = [](atmega32u4_t& c,uint16_t p,uint8_t v) {
             auto& a = *static_cast<Avr*>(c.jumperly_owner);
             if(!(c.data[c.uart_base() + 1] & 8)) return;
-            if(c.is_328p() && (!(c.data[c.uart_base()] & 0x20) || (c.data[addr::PRR0] & 2))) return;
-            c.data[c.uart_base()] &= ~(c.is_328p() ? 0x20 : 0x60);
-            a.tx_buffer = c.is_328p() ? v & a.uart_data_mask() : v;
-            if(c.is_328p() && a.uart_data_bits() == 9)
+            if(!(c.data[c.uart_base()] & 0x20) || a.uart_clock_gated()) return;
+            c.data[c.uart_base()] &= ~0x20;
+            a.tx_buffer = v & a.uart_data_mask();
+            if(a.uart_data_bits() == 9)
                 a.tx_buffer |= (c.data[c.uart_base()+1] & 1) << 8;
             a.service_uart();
         };
-        cpu.ld_handlers[cpu.uart_base() + 6] = [](atmega32u4_t& c,uint16_t p) {
+        cpu.ld_handlers[cpu.uart_base() + 6] = [](atmega32u4_t& c,uint16_t) {
             auto& a = *static_cast<Avr*>(c.jumperly_owner);
-            if(c.is_328p()) {
-                if(a.uart_rx_fifo.empty()) return uint8_t(0);
-                uint8_t v = uint8_t(a.uart_rx_fifo.front());
-                a.uart_rx_fifo.pop_front();
-                if(a.uart_rx_shift >= 0) {
-                    a.uart_rx_fifo.push_back(uint16_t(a.uart_rx_shift));
-                    a.uart_rx_shift = -1;
-                }
-                a.uart_rx_status();
-                c.schedule_interrupt_check();
-                return v;
+            if(a.uart_rx_fifo.empty()) return uint8_t(0);
+            uint8_t v = uint8_t(a.uart_rx_fifo.front());
+            a.uart_rx_fifo.pop_front();
+            if(a.uart_rx_shift >= 0) {
+                a.uart_rx_fifo.push_back(uint16_t(a.uart_rx_shift));
+                a.uart_rx_shift = -1;
             }
-            uint8_t v = c.data[p];
-            c.data[c.uart_base()] &= ~0x98;
+            a.uart_rx_status();
+            c.schedule_interrupt_check();
             return v;
         };
         serial_pos = 0;
         halted = false;
         if(stop_i2c) request(RESET);
     }
+    bool uart_power_reduced() const {
+        return cpu.is_328p() ? (cpu.data[addr::PRR0] & 2) != 0 : (cpu.data[addr::PRR1] & 1) != 0;
+    }
+    bool uart_clock_gated() const {
+        return uart_power_reduced() || (cpu.sleep328p && cpu.sleep328p_mode != 0);
+    }
     uint32_t baud_divisor() const {
-        uint32_t factor = cpu.is_328p() && (cpu.data[cpu.uart_base() + 2] & 0xc0) ? 2 :
+        uint32_t factor = (cpu.data[cpu.uart_base() + 2] & 0xc0) ? 2 :
             (cpu.data[cpu.uart_base()] & 2 ? 8 : 16);
         return factor *
             (1 + cpu.data[cpu.uart_base() + 4] + ((cpu.data[cpu.uart_base() + 5] & 15) << 8));
@@ -276,7 +271,6 @@ struct Avr {
     }
     uint8_t uart_data_mask() const { return uint8_t((1u << std::min(8u, uart_data_bits())) - 1); }
     uint32_t uart_frame_cycles() const {
-        if(!cpu.is_328p()) return baud_divisor() * 10;
         uint8_t ctrl = cpu.data[cpu.uart_base()+2];
         unsigned bits = (ctrl & 0xc0) == 0xc0 ? 8 :
             1 + uart_data_bits() + ((ctrl & 0x20) ? 1 : 0) + ((ctrl & 8) ? 2 : 1);
@@ -296,8 +290,7 @@ struct Avr {
         auto& status = cpu.data[cpu.uart_base()];
         uint64_t elapsed = cpu.cycle_count - uart_prev_cycle;
         uart_prev_cycle = cpu.cycle_count;
-        if(cpu.is_328p() && ((cpu.data[addr::PRR0] & 2) ||
-            (cpu.sleep328p && cpu.sleep328p_mode != 0))) {
+        if(uart_clock_gated()) {
             if(tx_shift >= 0) tx_done += elapsed;
             rx_next_cycle += elapsed;
             return;
@@ -315,7 +308,7 @@ struct Avr {
             status |= 0x20;
             changed = true;
         } else if(tx_shift < 0 && changed) status |= 0x40;
-        if(cpu.is_328p()) {
+        {
             if(!uart_rx.empty() && (cpu.data[cpu.uart_base() + 1] & 0x10) &&
                 cpu.cycle_count >= rx_next_cycle) {
                 uint16_t v = uart_rx.front() & uart_data_mask();
@@ -336,11 +329,6 @@ struct Avr {
                     changed = true;
                 }
             }
-        } else if(!uart_rx.empty() && (cpu.data[cpu.uart_base() + 1] & 0x10) && !(status & 0x80)) {
-            cpu.data[cpu.uart_base() + 6] = uart_rx.front();
-            uart_rx.pop_front();
-            status |= 0x80;
-            changed = true;
         }
         if(changed) cpu.schedule_interrupt_check();
     }
@@ -359,15 +347,19 @@ struct Avr {
         ep.ueintx |= reg::bit::UEINTX::RXOUTI | reg::bit::UEINTX::FIFOCON;
         usb_update_endpoint_interrupts(cpu);
     }
-    bool spi328p_enabled() const {
-        return cpu.is_328p() && (cpu.data[addr::SPCR] & 0x40) &&
-            !(cpu.data[addr::PRR0] & 4);
+    bool spi_enabled() const {
+        return (cpu.data[addr::SPCR] & 0x40) &&
+            !(cpu.data[addr::PRR0] & reg::bit::PRR0::PRSPI);
     }
     uint32_t spi_slave_state() const {
-        if(!spi328p_enabled() || (cpu.data[addr::SPCR] & 0x10) ||
+        if(!spi_enabled() || (cpu.data[addr::SPCR] & 0x10) ||
             (cpu.sleep328p && cpu.sleep328p_mode != 0)) return 0;
-        return 1u | ((cpu.data[addr::DDRB] & 0x10) ? 2u : 0u) |
-            (inputs[10] == 0 ? 4u : 0u);
+        const uint8_t miso_bit = cpu.is_328p() ? 4 : 3;
+        // For 32U4 a low PB0 is only injectable at silicon-test level;
+        // stock Leonardo has no externally wired SS contact.
+        const unsigned ss = cpu.is_328p() ? 10 : 17;
+        return 1u | ((cpu.data[addr::DDRB] & (1u << miso_bit)) ? 2u : 0u) |
+            (inputs[ss] == 0 ? 4u : 0u);
     }
     // At the byte-start barrier, latch both shift registers. The incoming byte
     // stays invisible to SPDR until the byte-end barrier.
@@ -401,25 +393,30 @@ struct Avr {
         }
         auto mask = 1u << p.bit;
         bool high = cpu.data[p.reg+2] & mask;
-        if(cpu.is_328p() && !(cpu.data[addr::PRR0] & 2)) {
+        if(!uart_power_reduced()) {
             // USART overrides the port direction. The host transports complete
             // frames, so TXD is represented by its idle level, not bit pulses.
-            if(gpio == 1 && (cpu.data[addr::UCSR0B] & 8)) return 2;
-            if(gpio == 0 && (cpu.data[addr::UCSR0B] & 0x10))
+            if(gpio == 1 && (cpu.data[cpu.uart_base()+1] & 8)) return 2;
+            if(gpio == 0 && (cpu.data[cpu.uart_base()+1] & 0x10))
                 return high && !(cpu.data[addr::MCUCR] & 0x10) ? 3 : 0;
         }
-        if(spi328p_enabled() && gpio >= 10 && gpio <= 13) {
+        if(spi_enabled() && (cpu.is_328p() ?
+            (gpio >= 10 && gpio <= 13) : (gpio >= 14 && gpio <= 16))) {
+            const unsigned ss = cpu.is_328p() ? 10 : 17;
+            const unsigned miso = cpu.is_328p() ? 12 : 14;
+            const unsigned mosi = cpu.is_328p() ? 11 : 16;
+            const unsigned sck = cpu.is_328p() ? 13 : 15;
             bool master = cpu.data[addr::SPCR] & 0x10;
             auto input = [&]() { return high && !(cpu.data[addr::MCUCR] & 0x10) ? 3u : 0u; };
             if(master) {
-                if(gpio == 12) return input();
-                if(gpio == 13 && (cpu.data[addr::DDRB] & mask))
+                if(gpio == miso) return input();
+                if(gpio == sck && (cpu.data[addr::DDRB] & mask))
                     return cpu.data[addr::SPCR] & 8 ? 2 : 1; // SCK idle CPOL.
-                if(gpio == 11 && (cpu.data[addr::DDRB] & mask))
+                if(gpio == mosi && (cpu.data[addr::DDRB] & mask))
                     return cpu.spi_data_byte & 0x80 ? 2 : 1; // byte-level MOSI.
             } else {
-                if(gpio != 12) return input(); // SS, MOSI, SCK forced inputs.
-                if(inputs[10] != 0) return 0; // deselected MISO always hi-Z.
+                if(gpio != miso) return input(); // MOSI, SCK forced inputs.
+                if(inputs[ss] != 0) return 0; // deselected MISO always hi-Z.
                 if(!(cpu.data[addr::DDRB] & mask)) return input();
                 auto tx = cpu.spi_slave_tx;
                 bool lsb = cpu.data[addr::SPCR] & 0x20;
@@ -428,16 +425,26 @@ struct Avr {
         }
         if(cpu.data[p.reg+1] & mask) {
             // Non-PWM output-compare modes use the timer output latch, not PORT.
-            if(cpu.is_328p()) {
-                auto compare = compare_output(gpio);
-                if(compare >= 0) high = compare != 0;
-            }
+            auto compare = compare_output(gpio);
+            if(compare >= 0) high = compare != 0;
             return high ? 2 : 1;
         }
         return high && !(cpu.data[addr::MCUCR] & 0x10) ? 3 : 0;
     }
     bool timer_pwm_clock_running(unsigned gpio) const {
         if(cpu.data[addr::GTCCR] & 0x80) return false;
+        if(!cpu.is_328p()) {
+            if(cpu.sleep328p && cpu.sleep328p_mode != 0) return false;
+            if(gpio == 3 || gpio == 11)
+                return !(cpu.data[addr::PRR0] & 0x20) && cpu.timer0.divider != 0;
+            if(gpio == 6 || gpio == 13)
+                return !(cpu.data[addr::PRR1] & 0x10) && cpu.timer4.divider != 0;
+            if(gpio == 9 || gpio == 10)
+                return !(cpu.data[addr::PRR0] & 8) && cpu.timer1.divider != 0;
+            if(gpio == 5)
+                return !(cpu.data[addr::PRR1] & 8) && cpu.timer3.divider != 0;
+            return false;
+        }
         bool timer2 = gpio == 3 || gpio == 11;
         if(cpu.sleep328p && cpu.sleep328p_mode != 0 &&
            !(timer2 && (cpu.sleep328p_mode == 3 || cpu.sleep328p_mode == 7))) return false;
@@ -449,11 +456,39 @@ struct Avr {
             return !(cpu.data[addr::PRR0] & 8) && cpu.timer1.divider != 0;
         return false;
     }
-    int compare_output(unsigned gpio, bool include_pwm = false) const {
+    int compare_output_channel(unsigned gpio, bool include_pwm = false,
+        bool oc1c = false) const {
         unsigned control = 0, shift = 0;
         unsigned wgm = 0;
         bool level = false, pwmMode = false;
-        if(gpio == 5 || gpio == 6) {
+        if(!cpu.is_328p()) {
+            auto const* t8 = &cpu.timer0;
+            auto const* t16 = &cpu.timer1;
+            if(gpio == 6 || gpio == 13) {
+                if(cpu.data[addr::PRR1] & 0x10) return -1;
+                bool const a = gpio == 13;
+                control = a ? addr::TCCR4A : addr::TCCR4C;
+                shift = a ? 6 : 2;
+                level = a ? cpu.timer4.ocA : cpu.timer4.ocD;
+                pwmMode = (cpu.data[control] & (a ? 2 : 1)) != 0;
+            }
+            if(gpio == 3 || (gpio == 11 && !oc1c)) {
+                control = addr::TCCR0A;
+                shift = gpio == 11 ? 6 : 4;
+                level = gpio == 11 ? t8->ocA : t8->ocB;
+                pwmMode = t8->phase_correct || t8->fast_pwm;
+                wgm = (cpu.data[addr::TCCR0A] & 3) | ((cpu.data[addr::TCCR0B] >> 1) & 4);
+            }
+            if(gpio == 5 || gpio == 9 || gpio == 10 || (gpio == 11 && oc1c)) {
+                t16 = gpio == 5 ? &cpu.timer3 : &cpu.timer1;
+                control = gpio == 5 ? addr::TCCR3A : addr::TCCR1A;
+                shift = gpio == 10 ? 4 : gpio == 11 ? 2 : 6;
+                level = gpio == 10 ? t16->ocB : gpio == 11 ? t16->ocC : t16->ocA;
+                pwmMode = t16->phase_correct || t16->fast_pwm;
+                wgm = (cpu.data[control] & 3) | ((cpu.data[control + 1] >> 1) & 12);
+            }
+            if(control == 0) return -1;
+        } else if(gpio == 5 || gpio == 6) {
             control = addr::TCCR0A; shift = gpio == 6 ? 6 : 4;
             auto& t = cpu.timer0;
             level = gpio == 6 ? t.ocA : t.ocB;
@@ -475,15 +510,44 @@ struct Avr {
         unsigned com = (cpu.data[control] >> shift) & 3;
         if(!com) return -1;
         if(pwmMode && com == 1) {
-            bool toggle = shift == 6 && (control == addr::TCCR1A ?
+            bool toggle = shift == 6 &&
+                (control == addr::TCCR1A || control == addr::TCCR3A ?
                 (wgm == 9 || wgm == 11 || wgm == 14 || wgm == 15) : (wgm == 5 || wgm == 7));
             if(!toggle) return -1;
         }
-        return (include_pwm || !pwmMode || !timer_pwm_clock_running(gpio)) ? int(level) : -1;
+        return (include_pwm || !pwmMode ||
+            !timer_pwm_clock_running(oc1c ? 9 : gpio)) ? int(level) : -1;
     }
-    Pwm pwm(unsigned gpio) const {
-        if(spi328p_enabled() && gpio == 11) return {};
+    int compare_output(unsigned gpio, bool include_pwm = false) const {
+        if(cpu.is_328p() || gpio != 11)
+            return compare_output_channel(gpio, include_pwm);
+
+        // ATmega32U4 7766J, Output Compare Modulator (OCM1C0A): PB7/D11 is
+        // shared by OC0A and OC1C. PORTB7 selects AND (0) or OR (1) when
+        // both compare outputs are connected; a lone channel drives directly.
+        const int oc0a = compare_output_channel(11, true);
+        const int oc1c = compare_output_channel(11, true, true);
+        if(oc0a < 0) return compare_output_channel(11, include_pwm, true);
+        if(oc1c < 0) return compare_output_channel(11, include_pwm);
+
+        const bool or_mode = (cpu.data[addr::PORTB] & 0x80) != 0;
+        if(!include_pwm) {
+            const bool pwm0 = (cpu.timer0.fast_pwm || cpu.timer0.phase_correct) &&
+                timer_pwm_clock_running(11);
+            const bool pwm1 = (cpu.timer1.fast_pwm || cpu.timer1.phase_correct) &&
+                timer_pwm_clock_running(9);
+            // A static low masks AND, a static high masks OR.
+            if(!pwm0 && (or_mode ? oc0a != 0 : oc0a == 0)) return oc0a;
+            if(!pwm1 && (or_mode ? oc1c != 0 : oc1c == 0)) return oc1c;
+            if(pwm0 || pwm1) return -1; // Host PWM drives this pin.
+        }
+        return or_mode ? (oc0a || oc1c) : (oc0a && oc1c);
+    }
+    Pwm pwm_channel(unsigned gpio, bool oc1c = false) const {
+        if(spi_enabled() && cpu.is_328p() && gpio == 11) return {};
         if(cpu.is_328p() && !timer_pwm_clock_running(gpio)) return {};
+        if(!cpu.is_328p() && cpu.sleep328p && cpu.sleep328p_mode != 0) return {};
+        if(!cpu.is_328p() && !timer_pwm_clock_running(oc1c ? 9 : gpio)) return {};
         if(drive(gpio) == 0 || drive(gpio) == 3) return {};
         uint32_t divider = 0, top = 0, compare = 0, com = 0;
         bool phase = false, fast = false;
@@ -508,6 +572,12 @@ struct Avr {
                 compare = gpio == 11 ? t.ocrNa : t.ocrNb;
                 com = (cpu.data[addr::TCCR2A] >> (gpio == 11 ? 6 : 4)) & 3;
             }
+        } else if(gpio == 11 && oc1c) {
+            if(cpu.data[addr::PRR0] & 8) return {};
+            auto& t = cpu.timer1;
+            divider = t.divider; top = t.top; phase = t.phase_correct; fast = t.fast_pwm;
+            compare = t.ocrNc;
+            com = (cpu.data[addr::TCCR1A] >> 2) & 3;
         } else if(gpio == 3 || gpio == 11) {
             if(cpu.data[addr::PRR0] & 0x20) return {};
             auto& t = cpu.timer0;
@@ -533,29 +603,38 @@ struct Avr {
                 compare = t.ocrNa;
             }
             divider = t.divider; top = t.top; phase = t.phase_correct; fast = !phase;
-            if(cpu.pll_num12) clock *= cpu.pll_num12 / 12.0;
+            if(cpu.pll_num12) clock *= cpu.pll_num12 * cpu.clock_divider() / 12.0;
         }
-        // Fast PWM mode 7 (OCRnA as TOP): OCnA may toggle at each
-        // compare match. Its output period is twice the timer period.
-        if(cpu.is_328p() && divider && com == 1 && fast &&
-           ((gpio == 6 && (cpu.data[addr::TCCR0A] & 3) == 3 && (cpu.data[addr::TCCR0B] & 8)) ||
-            (gpio == 11 && (cpu.data[addr::TCCR2A] & 3) == 3 && (cpu.data[addr::TCCR2B] & 8))))
+        // Timer0/2 Fast PWM mode 7 (OCRnA TOP): a toggling OCnA produces
+        // one output edge per timer period. The output frequency is half
+        // the PWM carrier, with 50% duty (7766J Section 13.6.3).
+        if(divider && com == 1 && fast &&
+           (cpu.is_328p() ?
+            ((gpio == 6 && (cpu.data[addr::TCCR0A] & 3) == 3 && (cpu.data[addr::TCCR0B] & 8)) ||
+             (gpio == 11 && (cpu.data[addr::TCCR2A] & 3) == 3 && (cpu.data[addr::TCCR2B] & 8))) :
+            (gpio == 11 && (cpu.data[addr::TCCR0A] & 3) == 3 && (cpu.data[addr::TCCR0B] & 8))))
             return {clock / (2.0 * divider * (top + 1.0)), 0.5};
-        if(cpu.is_328p() && divider && com == 1 && phase && top &&
-           ((gpio == 6 && (cpu.data[addr::TCCR0A] & 3) == 1 && (cpu.data[addr::TCCR0B] & 8)) ||
-            (gpio == 11 && (cpu.data[addr::TCCR2A] & 3) == 1 && (cpu.data[addr::TCCR2B] & 8))))
+        // OC0A may also toggle in phase-correct WGM5, with a counter
+        // period of 2*TOP timer ticks and one toggle per counter period.
+        if(divider && com == 1 && phase && top &&
+           (cpu.is_328p() ?
+            ((gpio == 6 && (cpu.data[addr::TCCR0A] & 3) == 1 && (cpu.data[addr::TCCR0B] & 8)) ||
+             (gpio == 11 && (cpu.data[addr::TCCR2A] & 3) == 1 && (cpu.data[addr::TCCR2B] & 8))) :
+            (gpio == 11 && (cpu.data[addr::TCCR0A] & 3) == 1 && (cpu.data[addr::TCCR0B] & 8))))
             return {clock / (4.0 * divider * top), 0.5};
-        // Timer1 permits OC1A toggle in Fast PWM modes 14/15 (ICR1/OCR1A TOP),
-        // and in phase-and-frequency-correct modes 9/11. Output period is
-        // twice the counter period, regardless of the OCR1A compare value.
-        if(cpu.is_328p() && gpio == 9 && divider && com == 1)
+        // Timer1/3 permit OCnA toggle in Fast PWM modes 14/15
+        // (ICRn/OCRnA TOP) and phase/frequency correct modes 9/11.
+        // In WGM9/11, OCRnA is TOP: it is visited once in the full up/down
+        // cycle (2*TOP ticks), giving one toggle per cycle, not two.
+        if((gpio == 9 || (!cpu.is_328p() && gpio == 5)) && divider && com == 1)
         {
-            uint32_t wgm = (cpu.data[addr::TCCR1A] & 3) |
-                ((cpu.data[addr::TCCR1B] >> 1) & 12);
+            uint32_t const control = gpio == 5 ? addr::TCCR3A : addr::TCCR1A;
+            uint32_t wgm = (cpu.data[control] & 3) |
+                ((cpu.data[control + 1] >> 1) & 12);
             if((wgm == 14 || wgm == 15) && fast)
                 return {clock / (2.0 * divider * (top + 1.0)), 0.5};
             if((wgm == 9 || wgm == 11) && phase && top)
-                return {clock / (2.0 * divider * top), 0.5};
+                return {clock / (4.0 * divider * top), 0.5};
         }
         if(!divider || !top || com < 2 || (!fast && !phase)) return {};
         double period = phase ? 2.0 * top : top + 1.0;
@@ -563,11 +642,34 @@ struct Avr {
         duty = std::min(duty, 1.0);
         return {clock / (divider * period), com == 3 ? 1 - duty : duty};
     }
+    Pwm pwm(unsigned gpio) const {
+        if(cpu.is_328p() || gpio != 11) return pwm_channel(gpio);
+        const int oc0a = compare_output_channel(11, true);
+        const int oc1c = compare_output_channel(11, true, true);
+        if(oc0a < 0) return oc1c < 0 ? Pwm{} : pwm_channel(11, true);
+        if(oc1c < 0) return pwm_channel(11);
+
+        const bool or_mode = (cpu.data[addr::PORTB] & 0x80) != 0;
+        const Pwm a = pwm_channel(11);
+        const Pwm c = pwm_channel(11, true);
+        if(a.frequency == 0)
+            return (or_mode ? oc0a != 0 : oc0a == 0) ? Pwm{} : c;
+        if(c.frequency == 0)
+            return (or_mode ? oc1c != 0 : oc1c == 0) ? Pwm{} : a;
+
+        // The host exposes only one (frequency, duty) per pad. Independent
+        // Timer0/Timer1 PWM carriers cannot be represented exactly: retain
+        // the faster carrier and their mean AND/OR duty. PINB7 readback above
+        // still uses the actual Boolean combination of both hardware latches.
+        const double duty = or_mode ? 1 - (1 - a.duty) * (1 - c.duty) :
+            a.duty * c.duty;
+        return {std::max(a.frequency, c.frequency), duty};
+    }
     std::array<Pwm,7> pwms() const {
         return {pwm(3),pwm(5),pwm(6),pwm(9),pwm(10),pwm(11),pwm(13)};
     }
     void refresh_comparator() {
-        if(!cpu.is_328p() || (cpu.sleep328p && cpu.sleep328p_mode != 0)) return;
+        if(cpu.sleep328p && cpu.sleep328p_mode != 0) return;
         auto& acsr = cpu.data[addr::ACSR];
         if(acsr & 0x80) return; // ACO is not updated while disabled.
         auto mv = [&](unsigned channel, unsigned gpio) {
@@ -576,12 +678,16 @@ struct Avr {
             auto p = pin(gpio);
             return int32_t((cpu.data[p.reg] & (1u << p.bit)) ? 5000 : 0);
         };
-        int32_t positive = acsr & 0x40 ? 1100 : mv(8, 6);
-        int32_t negative = mv(9, 7);
+        const bool p328 = cpu.is_328p();
+        int32_t positive = acsr & 0x40 ? 1100 : p328 ? mv(8, 6) : mv(14, 7);
+        // 32U4 has AIN0 on PE6/D7 and internal bandgap at the negative
+        // input by default (7766J 23.2), unlike 328P's AIN1 pad.
+        int32_t negative = p328 ? mv(9, 7) : 1100;
         if((cpu.data[addr::ADCSRB] & 0x40) && !(cpu.data[addr::ADCSRA] & 0x80) &&
            !(cpu.data[addr::PRR0] & 1)) {
             unsigned mux = cpu.data[addr::ADMUX] & 7;
-            negative = mv(mux, mux < 6 ? 14 + mux : pin_count());
+            static constexpr unsigned leo_adc[] = {23,22,31,31,21,20,19,18};
+            negative = mv(mux, p328 ? (mux < 6 ? 14 + mux : pin_count()) : leo_adc[mux]);
         }
         bool before = (acsr & 0x20) != 0, high = positive > negative;
         if(before == high) {
@@ -605,7 +711,7 @@ struct Avr {
             // PINx reads the physical OC output even when PWM overrides PORTx.
             // Keep the ABI's drive()/outputs() stable: sending each high-frequency
             // PWM latch edge as a separate GPIO event would defeat host PWM drive.
-            auto oc = cpu.is_328p() && !(spi328p_enabled() && gpio >= 11 && gpio <= 13)
+            auto oc = !(cpu.is_328p() && spi_enabled() && gpio >= 11 && gpio <= 13)
                 ? compare_output(gpio, true) : -1;
             if((d == 2 && oc != 0) || (d == 1 && oc == 1) ||
                (d != 1 && d != 2 &&
@@ -618,36 +724,44 @@ struct Avr {
             // or the comparator/ADC analog signal.
             cpu.data[addr::PINC] &= uint8_t(~(cpu.data[addr::DIDR0] & 0x3f));
             cpu.data[addr::PIND] &= uint8_t(~((cpu.data[addr::DIDR1] & 3) << 6));
+        } else {
+            cpu.data[addr::PINF] &= uint8_t(~(cpu.data[addr::DIDR0] & 0xf3));
+            const auto didr2 = cpu.data[addr::DIDR2];
+            cpu.data[addr::PIND] &= uint8_t(~(((didr2 & 1) << 4) | ((didr2 & 6) << 5)));
+            cpu.data[addr::PINB] &= uint8_t(~((didr2 & 0x38) << 1));
+            if(cpu.data[addr::DIDR1] & 1) cpu.data[addr::PINE] &= ~0x40;
         }
         auto pd = cpu.data[addr::PIND], pe = cpu.data[addr::PINE], pb = cpu.data[addr::PINB];
+        const unsigned ss = cpu.is_328p() ? 10 : 17;
+        if((cpu.data[addr::SPCR] & 0x50) == 0x50 &&
+            !(cpu.data[addr::DDRB] & (cpu.is_328p() ? 4u : 1u)) &&
+            inputs[ss] == 0 && !(cpu.data[addr::PRR0] & 4) &&
+            (!cpu.sleep328p || cpu.sleep328p_mode == 0)) {
+            // Both AVR chips have a hardware mode-fault input. Leonardo's
+            // PB0/SS is internal to the RX LED circuit, not exposed by ICSP.
+            cpu.data[addr::SPCR] &= ~0x10;
+            cpu.data[addr::SPSR] |= 0x80;
+            if(cpu.spi_busy) ++spi_master_abort_epoch;
+            cpu.spi_busy = false;
+            cpu.spi_slave_busy = false;
+            cpu.spi_flag_cycle = UINT64_MAX;
+            cpu.peripheral_queue.reschedule(UINT64_MAX, PQ_SPI);
+            cpu.schedule_interrupt_check();
+        }
         auto irq = [&](unsigned bit, unsigned mode, bool before, bool now) {
             if(mode == 0) {
                 cpu.data[addr::EIFR] &= uint8_t(~(1u << bit));
                 return;
             }
-            if(cpu.is_328p() && cpu.sleep328p && cpu.sleep328p_mode != 0)
-                return; // edge sensing requires clkI/O; only low-level wake is asynchronous.
+            if(cpu.sleep328p && cpu.sleep328p_mode != 0 &&
+               (cpu.is_328p() || bit == 6))
+                return; // 32U4 INT3:0 retain asynchronous edge wake sensing.
             if((mode == 1 && before != now) ||
                (mode == 2 && before && !now) || (mode == 3 && !before && now))
                 cpu.data[addr::EIFR] |= uint8_t(1u << bit);
         };
         auto pc = cpu.data[addr::PINC];
         if(cpu.is_328p()) {
-            if((cpu.data[addr::SPCR] & 0x50) == 0x50 &&
-                !(cpu.data[addr::DDRB] & 4) && inputs[10] == 0 &&
-                !(cpu.data[addr::PRR0] & 4) &&
-                (!cpu.sleep328p || cpu.sleep328p_mode == 0)) {
-                // In master mode SS is an active-low mode-fault input
-                // unless it has been configured as an output.
-                cpu.data[addr::SPCR] &= ~0x10;
-                cpu.data[addr::SPSR] |= 0x80;
-                if(cpu.spi_busy) ++spi_master_abort_epoch;
-                cpu.spi_busy = false;
-                cpu.spi_slave_busy = false;
-                cpu.spi_flag_cycle = UINT64_MAX;
-                cpu.peripheral_queue.reschedule(UINT64_MAX, PQ_SPI);
-                cpu.schedule_interrupt_check();
-            }
             // T0=PD4/D4, T1=PD5/D5. External clock selection CSn=6/7
             // counts the selected pin edge, independently of the CPU prescaler.
             if((last_pind ^ pd) & 0x10)
@@ -663,6 +777,14 @@ struct Avr {
             if((cpu.data[addr::PCICR] & 2) && ((last_pinc ^ pc) & cpu.data[addr::PCMSK1])) cpu.data[addr::PCIFR] |= 2;
             if((cpu.data[addr::PCICR] & 4) && ((last_pind ^ pd) & cpu.data[addr::PCMSK2])) cpu.data[addr::PCIFR] |= 4;
         } else {
+            // ATmega32U4: T0=PD7/D6, T1=PD6/D12,
+            // ICP1=PD4/D4, ICP3=PC7/D13 (datasheet 7766J).
+            if((last_pind ^ pd) & 0x80)
+                cpu.timer_external_clock_edge(0, (pd & 0x80) != 0);
+            if((last_pind ^ pd) & 0x40)
+                cpu.timer_external_clock_edge(1, (pd & 0x40) != 0);
+            cpu.timer1_capture_sample((pd & 0x10) != 0);
+            cpu.timer3_capture_sample((pc & 0x80) != 0);
             for(unsigned n=0; n<4; ++n)
                 irq(n, (cpu.data[addr::EICRA] >> (2*n)) & 3,
                     last_pind & (1u << n), pd & (1u << n));
@@ -724,7 +846,7 @@ double avr_pwm_duty(Avr* a, uint32_t gpio) { return a->pwm(gpio).duty; }
 void avr_gpio_input(Avr* a, uint32_t gpio, uint32_t level) {
     if(gpio < a->inputs.size() && level <= 2) {
         a->inputs[gpio] = uint8_t(level);
-        if(a->cpu.is_328p() && gpio == 10 && level != 0)
+        if(gpio == (a->cpu.is_328p() ? 10u : 17u) && level != 0)
             a->cpu.spi_slave_busy = false;
     }
 }
@@ -781,18 +903,16 @@ int avr_uart_take(Avr* a, uint32_t port) {
 }
 void avr_uart_write(Avr* a, uint32_t port, uint32_t byte) {
     if(port == 3 && !a->cpu.is_328p()) a->usb_rx.push_back(uint8_t(byte));
-    if(a->cpu.is_328p() && ((a->cpu.data[addr::PRR0] & 2) ||
-       (a->cpu.sleep328p && a->cpu.sleep328p_mode != 0))) return;
+    if(a->uart_clock_gated()) return;
     if(port == a->uart_port() && (a->cpu.data[a->cpu.uart_base() + 1] & 0x10)) {
         // Bound host injection batches (the serial monitor can submit a whole line).
         if(a->uart_rx.size() < 1024)
-            a->uart_rx.push_back(uint16_t(byte & (a->cpu.is_328p() ? 0x1ff : 0xff)));
+            a->uart_rx.push_back(uint16_t(byte & 0x1ff));
         else a->cpu.data[a->cpu.uart_base()] |= 0x08;
     }
 }
 uint32_t avr_uart_baud(Avr* a) {
-    if(a->cpu.is_328p() && ((a->cpu.data[addr::PRR0] & 2) ||
-       (a->cpu.sleep328p && a->cpu.sleep328p_mode != 0))) return 0;
+    if(a->uart_clock_gated()) return 0;
     return (a->cpu.data[a->cpu.uart_base() + 1] & 0x18) ?
         16000000u / a->cpu.clock_divider() / a->baud_divisor() : 0;
 }
@@ -814,7 +934,10 @@ uint32_t avr_run(Avr* a, uint32_t budget) {
         bool spi_was_busy = c.spi_busy;
         c.advance_cycle();
         a->oscillator_cycles += (c.cycle_count - previous) * divider;
-        if(c.is_328p() && spi_was_busy && !c.spi_busy && c.cycle_count < spi)
+        // The 32U4 fast-SPI RX deadline is one cycle before its retained
+        // transmit-zero boundary. Completing normally there is NOT a
+        // cancellation; only a stop before spi_done_cycle aborts the peer.
+        if(spi_was_busy && !c.spi_busy && c.cycle_count < c.spi_done_cycle)
             ++a->spi_master_abort_epoch;
         // Return at the guest instruction boundary before a new peripheral
         // request can be issued. JS cancels the stale old token first.
@@ -822,11 +945,13 @@ uint32_t avr_run(Avr* a, uint32_t budget) {
         if(a->pending == Avr::NONE && c.spi_busy && spi != c.spi_transmit_zero_cycle) {
             // The master itself completes on its existing peripheral deadline;
             // the circuit uses the remaining oscillator cycles to finish the slave.
-            auto remaining = c.spi_transmit_zero_cycle > c.cycle_count
-                ? (c.spi_transmit_zero_cycle - c.cycle_count) * divider : 0;
-            a->request(Avr::SPI, c.spi_data_byte, c.is_328p() ? uint32_t(remaining) : 0);
+            // End at the actual shift/RX deadline. On fast ATmega32U4 this
+            // precedes the retained FX zero-byte boundary by one CPU cycle.
+            auto remaining = c.spi_done_cycle > c.cycle_count
+                ? (c.spi_done_cycle - c.cycle_count) * divider : 0;
+            a->request(Avr::SPI, c.spi_data_byte, uint32_t(remaining));
         }
-        if(c.is_328p() && a->pending == Avr::NONE && a->i2c_active &&
+        if(a->pending == Avr::NONE && a->i2c_active &&
             (!(c.data[addr::TWCR] & 4) || (c.data[addr::PRR0] & 0x80))) {
             a->i2c_active = false;
             a->request(Avr::RESET);

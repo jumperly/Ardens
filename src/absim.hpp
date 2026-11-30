@@ -524,7 +524,7 @@ struct atmega32u4_t
     uint64_t clkpr_unlock_until = 0;
     uint64_t watchdog_unlock_until = 0;
     uint32_t clock_divider() const {
-        return is_328p() ? 1u << std::min<unsigned>(data[reg::addr::CLKPR] & 15, 8) : 1u;
+        return 1u << std::min<unsigned>(data[reg::addr::CLKPR] & 15, 8);
     }
     void enter_sleep328p();
     void leave_sleep328p();
@@ -748,6 +748,7 @@ struct atmega32u4_t
     // Called after the host has sampled the physical pins for this MCU cycle.
     void timer_external_clock_edge(unsigned timer_number, bool rising);
     void timer1_capture_sample(bool level, bool from_comparator = false);
+    void timer3_capture_sample(bool level);
     // Comparator calls this on every ACO change; ACIC source selection is checked here.
     void timer1_capture_edge(bool high);
     static void timer2_handle_st_regs(atmega32u4_t&, uint16_t, uint8_t);
@@ -790,7 +791,7 @@ struct atmega32u4_t
         bool fast_pwm;
         bool top_source_icr;
         bool compare_block_next_tick;
-        bool ocA = false, ocB = false;
+        bool ocA = false, ocB = false, ocC = false;
         bool capture_pin_level = false, capture_comparator_level = false;
         bool capture_last_level = false, capture_initialized = false;
         bool capture_pending = false, capture_pending_level = false;
@@ -850,6 +851,7 @@ struct atmega32u4_t
         bool compare_block_next_tick;
         bool tcnt_write_pending;
         bool tcnt_write_pending_seen;
+        bool ocA = false, ocB = false, ocD = false;
         uint32_t start_delay_cycles;
         uint32_t tcnt_write_value;
         template<class A> void serialize(A& a)
@@ -999,6 +1001,7 @@ struct atmega32u4_t
     uint64_t adc328p_sample_cycle = 0;
     uint64_t adc328p_end_cycle = 0;
     uint8_t adc328p_admux = 0;
+    uint8_t adc_latched_mux = 0;
     uint16_t adc328p_sample = 0;
     void adc328p_start(bool triggered, bool continuous = false);
     void adc328p_update();

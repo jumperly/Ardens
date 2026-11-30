@@ -74,3 +74,15 @@ Asynchronous Timer2 has no external TOSC source on these board manifests.
 Full bit-waveform bus timing, arbitrary alternate-function mux modes,
 physical USB/ISP, and exact power/fuse behavior remain outside the model.
 ATmega2560 and ATtiny85 require separate profiles.
+
+The expanded Jumperly ATmega32U4 profile shares the scheduled ADC,
+USART FIFO/ninth-bit and reset/watchdog paths where the silicon permits.
+Its distinct MUX5/AREF/2.56 V/differential ADC, comparator, DIDR, USART1,
+Timer0/1/3/4 OC and capture mapping, external T0/T1 clocks, PLL timer domain,
+protected CLKPR and sleep/wake sources remain device-specific. SPI supports
+the internal PB0/SS slave path at silicon ABI level; stock Leonardo exposes
+only SCK/MOSI/MISO on ICSP, so its board adapter registers no fictional SS.
+TWI slave transactions share the deferred firmware-peer protocol. Physical
+USB, analog noise, exact alternate-function combinations, full Timer4
+dead-time/fault behavior and bit-level bus waveforms remain outside the
+verified model.

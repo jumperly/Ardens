@@ -1264,8 +1264,7 @@ uint32_t instr_sleep(atmega32u4_t& cpu, avr_instr_t i)
 {
     if(cpu.data[reg::addr::SMCR] & 0x1)
     {
-        if(cpu.is_328p()) cpu.enter_sleep328p();
-        else cpu.active = false;
+        cpu.enter_sleep328p();
     }
     cpu.pc += 1;
     return 1;

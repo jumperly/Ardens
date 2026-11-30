@@ -40,6 +40,15 @@ void atmega32u4_t::reset()
     st_handlers[reg::addr::PRR1] = st_handle_prr1;
     st_handlers[reg::addr::GTCCR] = st_handle_gtccr;
     st_handlers[reg::addr::ADCSRA] = adc_st_handle_adcsra;
+#ifdef ARDENS_JUMPERLY
+    st_handlers[reg::addr::ADCSRB] = adc328p_st_adcsrb;
+    st_handlers[reg::addr::ACSR] = adc328p_st_acsr;
+    ld_handlers[reg::addr::ADCL] = adc328p_ld_result;
+    ld_handlers[reg::addr::ADCH] = adc328p_ld_result;
+    st_handlers[reg::addr::ADCL] = adc328p_ignore_result_write;
+    st_handlers[reg::addr::ADCH] = adc328p_ignore_result_write;
+    st_handlers[reg::addr::ADMUX] = adc328p_st_admux;
+#endif
     st_handlers[reg::addr::TWSR] = twi_handle_st_twsr;
     st_handlers[reg::addr::TWAR] = twi_handle_st_twar_or_twamr;
     st_handlers[reg::addr::TWDR] = twi_handle_st_twdr;
@@ -91,6 +100,9 @@ void atmega32u4_t::reset()
     st_handlers[reg::addr::MCUCR] = st_handle_mcucr;
     st_handlers[reg::addr::SPMCSR] = st_handle_spmcsr;
     st_handlers[reg::addr::WDTCSR] = st_handle_wdtcsr;
+#ifdef ARDENS_JUMPERLY
+    ld_handlers[reg::addr::WDTCSR] = ld_handle_wdtcsr;
+#endif
 
     st_handlers[reg::addr::TIMSK0] = st_handler_timsk;
     st_handlers[reg::addr::TIMSK1] = st_handler_timsk;
@@ -122,10 +134,10 @@ void atmega32u4_t::reset()
         st_handlers[i] = usb_st_handler;
         ld_handlers[i] = usb_ld_handler;
     }
+    st_handlers[reg::addr::CLKPR] = st_handle_clkpr;
+    ld_handlers[reg::addr::CLKPR] = ld_handle_clkpr;
     if(is_328p())
     {
-        st_handlers[reg::addr::CLKPR] = st_handle_clkpr;
-        ld_handlers[reg::addr::CLKPR] = ld_handle_clkpr;
         ld_handlers[reg::addr::WDTCSR] = ld_handle_wdtcsr;
         st_handlers[reg::addr::ADCSRB] = adc328p_st_adcsrb;
         st_handlers[reg::addr::ACSR] = adc328p_st_acsr;
@@ -159,16 +171,16 @@ void atmega32u4_t::soft_reset(bool power_on)
         update_eeprom();
     bool keep_eeprom_write = !power_on && eeprom_program_cycles != 0;
 
-    // Reset registers. On the 328P an external/watchdog reset retains SRAM.
+    // Reset registers. External/watchdog reset retains SRAM on both AVR profiles.
 
     // preserve button pins
     uint8_t pinb = data[reg::addr::PINB];
     uint8_t pine = data[reg::addr::PINE];
     uint8_t pinf = data[reg::addr::PINF];
 
-    if(is_328p() && !power_on)
+    if((is_328p() || jumperly_owner) && !power_on)
     {
-        uint8_t cause = data[reg::addr::MCUSR] & 0x0f;
+        uint8_t cause = data[reg::addr::MCUSR] & (is_328p() ? 0x0f : 0x3f);
         std::fill(data.begin(), data.begin() + 0x100, 0);
         data[reg::addr::MCUSR] = cause;
         if(cause & reg::bit::MCUSR::WDRF)
@@ -301,6 +313,7 @@ void atmega32u4_t::soft_reset(bool power_on)
     adc328p_clock_origin = cycle_count;
     adc328p_sample_cycle = adc328p_end_cycle = 0;
     adc328p_admux = 0;
+    adc_latched_mux = 0;
     adc328p_sample = 0;
 
     sound_prev_cycle = cycle_count;

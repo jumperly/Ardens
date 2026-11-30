@@ -34,16 +34,17 @@ void atmega32u4_t::spi_handle_st_spcr_or_spsr(
     if(!(spcr & SPE))
         cpu.spi_busy = false;
 
-    // Arduboy ain't no slave
+    // Both AVR profiles implement SPI slave mode. The Leonardo board itself
+    // does not expose PB0/SS on a header, but the silicon still has the mode.
     constexpr uint8_t MSTR = reg::bit::SPCR::MSTR;
     if(!(spcr & MSTR))
         cpu.spi_busy = false;
-    if(cpu.is_328p() && (cpu.data[reg::addr::PRR0] & 4))
+    if(cpu.data[reg::addr::PRR0] & reg::bit::PRR0::PRSPI)
         cpu.spi_busy = false;
-    if(cpu.is_328p() && (!(spcr & SPE) || (spcr & MSTR) ||
-        (cpu.data[reg::addr::PRR0] & 4)))
+    if(!(spcr & SPE) || (spcr & MSTR) ||
+        (cpu.data[reg::addr::PRR0] & reg::bit::PRR0::PRSPI))
         cpu.spi_slave_busy = false;
-    if(cpu.is_328p()) cpu.schedule_interrupt_check();
+    cpu.schedule_interrupt_check();
 }
 
 static uint8_t reverse_bits(uint8_t byte)
@@ -112,11 +113,12 @@ void atmega32u4_t::spi_handle_st_spdr(
     constexpr uint8_t DORD = reg::bit::SPCR::DORD;
 
     constexpr uint8_t SPE = reg::bit::SPCR::SPE;
-    if(!(spcr & SPE) || (cpu.is_328p() && (cpu.data[reg::addr::PRR0] & 4)))
+    if(!(spcr & SPE) ||
+       (cpu.data[reg::addr::PRR0] & reg::bit::PRR0::PRSPI))
         return;
 
     constexpr uint8_t MSTR = reg::bit::SPCR::MSTR;
-    if(cpu.is_328p() && !(spcr & MSTR))
+    if(!(spcr & MSTR))
     {
         if(cpu.spi_slave_busy)
             spsr |= WCOL;
