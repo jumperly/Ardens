@@ -23,7 +23,15 @@ void atmega32u4_t::st_handle_prr0(
 {
     assert(ptr == reg::addr::PRR0);
     sync_write_barrier(cpu);
+    if(cpu.is_328p()) x &= 0xef; // PRR bit 4 is reserved.
     cpu.data[reg::addr::PRR0] = x;
+    if(cpu.is_328p() && (x & 4))
+    {
+        cpu.spi_busy = false;
+        cpu.spi_slave_busy = false;
+        cpu.spi_flag_cycle = UINT64_MAX;
+        cpu.peripheral_queue.reschedule(UINT64_MAX, PQ_SPI);
+    }
     cpu.update_sync_timers();
     cpu.adc_handle_prr0(x);
     cpu.twi_handle_prr0(x);
@@ -76,6 +84,12 @@ void atmega32u4_t::st_handle_mcucr(
 void atmega32u4_t::st_handle_mcusr(
     atmega32u4_t& cpu, uint16_t ptr, uint8_t x)
 {
+    if(cpu.is_328p())
+    {
+        cpu.data[ptr] &= x & 0x0f;
+        if(cpu.data[ptr] & 8) cpu.data[reg::addr::WDTCSR] |= 8;
+        return;
+    }
     x &= reg::bit::MCUSR::PORF |
         reg::bit::MCUSR::EXTRF |
         reg::bit::MCUSR::BORF |
@@ -89,12 +103,76 @@ void atmega32u4_t::st_handle_mcusr(
 void atmega32u4_t::st_handle_wdtcsr(
     atmega32u4_t& cpu, uint16_t ptr, uint8_t x)
 {
+    if(cpu.is_328p())
+    {
+        cpu.update_watchdog();
+        uint8_t old = cpu.data[ptr];
+        uint8_t v = (old & 0x2f) | (x & 0x40) | (old & ~x & 0x80);
+        if((x & 0x18) == 0x18)
+        {
+            cpu.watchdog_unlock_until = cpu.cycle_count + 4;
+            v |= 0x18;
+        }
+        else if(cpu.watchdog_unlock_until && cpu.cycle_count <= cpu.watchdog_unlock_until)
+        {
+            v = (x & 0x6f) | (old & ~x & 0x80);
+            cpu.watchdog_unlock_until = 0;
+        }
+        if(cpu.data[reg::addr::MCUSR] & 8) v |= 8;
+        cpu.data[ptr] = v;
+        if(((old ^ v) & 0x2f) || (!(old & 0x48) && (v & 0x48)))
+            cpu.watchdog_divider_cycle = 0;
+        cpu.update_watchdog_prescaler();
+        cpu.watchdog_next_cycle = cpu.cycle_count +
+            (cpu.watchdog_divider - cpu.watchdog_divider_cycle + cpu.clock_divider() - 1) / cpu.clock_divider();
+        cpu.peripheral_queue.reschedule(cpu.watchdog_next_cycle, PQ_WATCHDOG);
+        cpu.schedule_interrupt_check();
+        return;
+    }
     // TODO: WDTON fuse
     // TODO: model WDCE behavior
     cpu.watchdog_divider_cycle = 0;
     x &= ~reg::bit::WDTCSR::WDIF;
     cpu.data[ptr] = x;
     cpu.update_watchdog();
+}
+
+uint8_t atmega32u4_t::ld_handle_wdtcsr(atmega32u4_t& c, uint16_t p)
+{
+    if(c.cycle_count > c.watchdog_unlock_until) c.data[p] &= ~0x10;
+    return c.data[p];
+}
+
+uint8_t atmega32u4_t::ld_handle_clkpr(atmega32u4_t& c, uint16_t p)
+{
+    if(c.cycle_count > c.clkpr_unlock_until) c.data[p] &= ~0x80;
+    return c.data[p];
+}
+
+void atmega32u4_t::st_handle_clkpr(atmega32u4_t& c, uint16_t p, uint8_t x)
+{
+    if(x == 0x80)
+    {
+        c.clkpr_unlock_until = c.cycle_count + 4;
+        c.data[p] |= 0x80;
+    }
+    else if(c.clkpr_unlock_until && c.cycle_count <= c.clkpr_unlock_until)
+    {
+        c.update_watchdog();
+        c.update_eeprom();
+        c.data[p] = std::min<uint8_t>(x & 15, 8);
+        c.clkpr_unlock_until = 0;
+        c.watchdog_next_cycle = c.cycle_count +
+            (c.watchdog_divider - c.watchdog_divider_cycle + c.clock_divider() - 1) / c.clock_divider();
+        c.peripheral_queue.reschedule(c.watchdog_next_cycle, PQ_WATCHDOG);
+        if(c.eeprom_program_cycles)
+        {
+            uint32_t next = (c.eeprom_program_cycles + c.clock_divider() - 1) / c.clock_divider();
+            if(c.eeprom_clear_eempe_cycles)
+                next = std::min(next, c.eeprom_clear_eempe_cycles);
+            c.peripheral_queue.reschedule(c.cycle_count + next, PQ_EEPROM);
+        }
+    }
 }
 
 void atmega32u4_t::update_watchdog_prescaler()
@@ -116,18 +194,19 @@ void atmega32u4_t::update_watchdog()
     uint32_t cycles = uint32_t(cycle_count - watchdog_prev_cycle);
     watchdog_prev_cycle = cycle_count;
 
-    uint32_t wdt_hits = increase_counter(watchdog_divider_cycle, cycles, watchdog_divider);
+    uint32_t wdt_hits = increase_counter(watchdog_divider_cycle, cycles * clock_divider(), watchdog_divider);
 
     if(wdt_hits != 0)
     {
         // watchdog timeout
         uint8_t csr = data[reg::addr::WDTCSR];
-        if(csr & reg::bit::WDTCSR::WDIE)
+        if((csr & reg::bit::WDTCSR::WDIE) &&
+            !(is_328p() && (csr & 0xc8) == 0xc8))
         {
             // interrupt
             data[reg::addr::WDTCSR] |= reg::bit::WDTCSR::WDIF;
             schedule_interrupt_check();
-            if(csr & reg::bit::WDTCSR::WDE)
+            if((csr & reg::bit::WDTCSR::WDE) && !is_328p())
             {
                 // if also system reset, disable interrupt
                 data[reg::addr::WDTCSR] &= ~reg::bit::WDTCSR::WDIE;
@@ -136,8 +215,14 @@ void atmega32u4_t::update_watchdog()
         else if(csr & reg::bit::WDTCSR::WDE)
         {
             // system reset
+            uint8_t old_reset_flags = data[reg::addr::MCUSR];
             soft_reset();
             data[reg::addr::MCUSR] |= reg::bit::MCUSR::WDRF;
+            if(is_328p())
+            {
+                data[reg::addr::MCUSR] |= old_reset_flags & 0x0f;
+                data[reg::addr::WDTCSR] |= reg::bit::WDTCSR::WDE;
+            }
             return;
         }
     }
@@ -148,7 +233,8 @@ void atmega32u4_t::update_watchdog()
     watchdog_divider_cycle %= watchdog_divider;
 
     // schedule next update
-    watchdog_next_cycle = watchdog_prev_cycle + watchdog_divider - watchdog_divider_cycle;
+    watchdog_next_cycle = watchdog_prev_cycle +
+        (watchdog_divider - watchdog_divider_cycle + clock_divider() - 1) / clock_divider();
     peripheral_queue.schedule(watchdog_next_cycle, PQ_WATCHDOG);
 }
 
@@ -310,10 +396,88 @@ inline void atmega32u4_t::schedule_interrupt_check()
     peripheral_queue.schedule(cycle_count, PQ_INTERRUPT);
 }
 
+void atmega32u4_t::enter_sleep328p()
+{
+    uint8_t mode = (data[reg::addr::SMCR] >> 1) & 7;
+    // SM=4 and 5 are reserved on this part.
+    if(mode == 4 || mode == 5) return;
+    update_sync_timers();
+    sleep328p = true;
+    sleep328p_mode = mode;
+    sleep328p_start_cycle = cycle_count;
+    sleep328p_paused.fill(UINT64_MAX);
+    if(mode != 0)
+    {
+        constexpr pqueue_type types[] = {PQ_SPI, PQ_TWI, PQ_ADC};
+        for(unsigned n = 0; n < (mode == 1 ? 2u : 3u); ++n)
+        {
+            sleep328p_paused[n] = peripheral_queue.scheduled_cycle(types[n]);
+            peripheral_queue.reschedule(UINT64_MAX, types[n]);
+        }
+    }
+    update_sync_timers();
+    active = false;
+    if(mode <= 1 && (data[reg::addr::ADCSRA] & 0x80) && !adc_busy)
+        adc328p_start(false);
+    schedule_interrupt_check();
+}
+
+void atmega32u4_t::leave_sleep328p()
+{
+    if(!sleep328p) return;
+    update_sync_timers();
+    uint64_t elapsed = cycle_count - sleep328p_start_cycle;
+    auto shift = [elapsed](uint64_t& t) { if(t != UINT64_MAX) t += elapsed; };
+    if(sleep328p_mode != 0)
+    {
+        if(spi_busy) { shift(spi_transmit_zero_cycle); shift(spi_done_cycle); }
+        shift(spi_flag_cycle);
+        if(twi_busy) shift(twi_done_cycle);
+        if(sleep328p_mode != 1)
+        {
+            shift(adc328p_clock_origin);
+            if(adc_busy) { shift(adc328p_sample_cycle); shift(adc328p_end_cycle); }
+        }
+        constexpr pqueue_type types[] = {PQ_SPI, PQ_TWI, PQ_ADC};
+        for(unsigned n = 0; n < 3; ++n)
+            if(sleep328p_paused[n] != UINT64_MAX)
+                peripheral_queue.reschedule(sleep328p_paused[n] + elapsed, types[n]);
+    }
+    sleep328p = false;
+    sleep328p_mode = 0;
+    update_sync_timers();
+}
+
+bool atmega32u4_t::sleep328p_wake_allowed(uint8_t vector) const
+{
+    if(!sleep328p || sleep328p_mode == 0) return true;
+    if(vector >= 6 && vector <= 12) return true; // PCINT and watchdog
+    if(vector == 48) return true; // TWI address match is asynchronous
+    if(vector == 2 || vector == 4)
+        return !(data[reg::addr::EICRA] & (3u << (vector - 2)));
+    if(vector >= 14 && vector <= 18)
+        return sleep328p_mode == 3 || sleep328p_mode == 7 ||
+            (sleep328p_mode == 1 && (data[reg::addr::ASSR] & 0x20));
+    return sleep328p_mode == 1 && (vector == 42 || vector == 44 || vector == 50);
+}
+
 ARDENS_FORCEINLINE bool atmega32u4_t::check_interrupt(
     uint8_t vector, uint8_t flag, uint8_t& tifr)
 {
     if(!flag) return false;
+    if(is_328p() && sleep328p)
+    {
+        if(!sleep328p_wake_allowed(vector)) return false;
+        leave_sleep328p();
+        if(!(data[reg::addr::SREG] & reg::bit::SREG::I))
+        {
+            // An individually enabled wake source resumes execution even with
+            // the global I flag cleared; no vector and no flag acknowledgement.
+            active = false;
+            wakeup_cycles = 4;
+            return true;
+        }
+    }
     //if(wakeup_cycles != 0) return false;
     assert(wakeup_cycles == 0);
     push_stack_frame(pc);
@@ -351,7 +515,7 @@ ARDENS_FORCEINLINE void atmega32u4_t::check_all_interrupts()
     auto& tifr4 = data[reg::addr::TIFR4];
     auto& timsk4 = data[reg::addr::TIMSK4];
 
-    if(!(prev_sreg & sreg & reg::bit::SREG::I))
+    if(!(is_328p() && sleep328p) && !(prev_sreg & sreg & reg::bit::SREG::I))
     {
         if(sreg & reg::bit::SREG::I)
             peripheral_queue.schedule(cycle_count + 1, PQ_INTERRUPT);
@@ -481,7 +645,11 @@ void atmega32u4_t::check_328p_interrupts()
     for(unsigned n = 0; n < 3; ++n)
         if(check_interrupt(6 + 2*n, pcifr & data[reg::addr::PCICR] & (1u << n), pcifr)) return;
     auto& wdt = data[reg::addr::WDTCSR];
-    if(check_interrupt(12, (wdt & 0x40) ? (wdt & 0x80) : 0, wdt)) return;
+    if(check_interrupt(12, (wdt & 0x40) ? (wdt & 0x80) : 0, wdt))
+    {
+        if((wdt & 8) && !(wdt & 0x80)) wdt &= ~0x40;
+        return;
+    }
     auto timer = [&](uint8_t flags, uint8_t mask, uint8_t first) {
         auto& f = data[flags];
         uint8_t i = f & data[mask];
@@ -506,6 +674,8 @@ void atmega32u4_t::check_328p_interrupts()
         dummy = 1;
         if(check_interrupt(44, 1, dummy)) return;
     }
+    auto& acsr = data[reg::addr::ACSR];
+    if((acsr & 0x18) == 0x18 && check_interrupt(46, 0x10, acsr)) return;
     auto& twcr = data[reg::addr::TWCR];
     if((twcr & 0x81) == 0x81)
     {
@@ -537,6 +707,7 @@ bool atmega32u4_t::advance_peripherals()
     {
         if(jumperly_blocked)
             return false;
+        adc328p_poll_trigger();
         auto qi = peripheral_queue.next();
         if(qi.cycle > cycle_count)
             break;

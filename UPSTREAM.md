@@ -59,9 +59,18 @@ The ATmega328P patch depends on the integrated host ABI. The shared AVR5
 interpreter selects a device profile using avr_new_device(0 = ATmega32U4,
 1 = ATmega328P); avr_new() remains compatible. ATmega328P has 2 KiB SRAM,
 32 KiB flash, 1 KiB EEPROM, PORTB/C/D, USART0, INT0/1 and PCINT0/1/2,
-Timer0/1/2, ADC0-7, and SPI/TWI master support. The standalone model runs
-at 16 MHz, without bootloader or USB controller on 328P. PWM is represented
-as frequency and duty. Asynchronous Timer2, full alternate-function pin
-multiplexing, input capture, analog comparator, external AREF, ADC
-temperature sensing/auto-trigger and full power/fuse behavior remain
-outside the beta scope. ATmega2560 and ATtiny85 require separate profiles.
+Timer0/1/2, ADC0-7, and SPI/TWI master and slave support. The standalone model starts
+at 16 MHz, without bootloader or USB controller on 328P. The expanded profile
+implements protected CLKPR/WDTCSR writes, independent watchdog/EEPROM timing,
+sleep/wake clock gating, compare output latches, external T0/T1, ICP1/ACIC,
+comparator and DIDR, ADC sample/complete events with auto-trigger and
+data-register locking, and USART frame/FIFO semantics including ninth-bit
+transfer. The host supplies ADC reference and analog input values from its
+circuit model. PWM is represented as frequency and duty at the host boundary.
+SPI exposes byte-level slave transfers with SS, DDR and SPIF/WCOL behavior.
+TWI exposes a detached host transaction for clock stretching; AVR instructions,
+timers and watchdog continue while an addressed firmware slave services TWINT.
+Asynchronous Timer2 has no external TOSC source on these board manifests.
+Full bit-waveform bus timing, arbitrary alternate-function mux modes,
+physical USB/ISP, and exact power/fuse behavior remain outside the model.
+ATmega2560 and ATtiny85 require separate profiles.

@@ -124,6 +124,16 @@ void atmega32u4_t::reset()
     }
     if(is_328p())
     {
+        st_handlers[reg::addr::CLKPR] = st_handle_clkpr;
+        ld_handlers[reg::addr::CLKPR] = ld_handle_clkpr;
+        ld_handlers[reg::addr::WDTCSR] = ld_handle_wdtcsr;
+        st_handlers[reg::addr::ADCSRB] = adc328p_st_adcsrb;
+        st_handlers[reg::addr::ACSR] = adc328p_st_acsr;
+        ld_handlers[reg::addr::ADCL] = adc328p_ld_result;
+        ld_handlers[reg::addr::ADCH] = adc328p_ld_result;
+        st_handlers[reg::addr::ADCL] = adc328p_ignore_result_write;
+        st_handlers[reg::addr::ADCH] = adc328p_ignore_result_write;
+        st_handlers[reg::addr::ADMUX] = adc328p_st_admux;
         // Never allow an overlapping Timer4 handler to claim a USART0 register.
         for(unsigned i = 0; i < 256; ++i)
             if(!data_address_valid(i)) ld_handlers[i] = nullptr, st_handlers[i] = nullptr;
@@ -149,14 +159,22 @@ void atmega32u4_t::soft_reset(bool power_on)
         update_eeprom();
     bool keep_eeprom_write = !power_on && eeprom_program_cycles != 0;
 
-    // clear all registers and RAM, reset state
+    // Reset registers. On the 328P an external/watchdog reset retains SRAM.
 
     // preserve button pins
     uint8_t pinb = data[reg::addr::PINB];
     uint8_t pine = data[reg::addr::PINE];
     uint8_t pinf = data[reg::addr::PINF];
 
-    data = {};
+    if(is_328p() && !power_on)
+    {
+        uint8_t cause = data[reg::addr::MCUSR] & 0x0f;
+        std::fill(data.begin(), data.begin() + 0x100, 0);
+        data[reg::addr::MCUSR] = cause;
+        if(cause & reg::bit::MCUSR::WDRF)
+            data[reg::addr::WDTCSR] = reg::bit::WDTCSR::WDE;
+    }
+    else data = {};
 
     data[reg::addr::PINB] = pinb;
     data[reg::addr::PINE] = pine;
@@ -177,6 +195,9 @@ void atmega32u4_t::soft_reset(bool power_on)
     active = true;
     wakeup_cycles = false;
     just_interrupted = false;
+    sleep328p = false;
+    sleep328p_mode = 0;
+    clkpr_unlock_until = watchdog_unlock_until = 0;
 
     num_stack_frames = 0;
     pushed_at_least_once = false;
@@ -224,6 +245,8 @@ void atmega32u4_t::soft_reset(bool power_on)
     spi_wcol_read = false;
     spi_fast_transfer = false;
     spi_data_latched = false;
+    spi_slave_busy = false;
+    spi_slave_tx = spi_slave_rx = 0;
     spi_data_byte = 0;
     spi_datain_byte = 0;
     spi_clock_cycles = 4;
@@ -273,6 +296,12 @@ void atmega32u4_t::soft_reset(bool power_on)
     adc_ref = 0;
     adc_result = 0;
     adc_busy = false;
+    adc328p_first = true;
+    adc328p_sampled = adc328p_locked = adc328p_trigger_high = false;
+    adc328p_clock_origin = cycle_count;
+    adc328p_sample_cycle = adc328p_end_cycle = 0;
+    adc328p_admux = 0;
+    adc328p_sample = 0;
 
     sound_prev_cycle = cycle_count;
     sound_cycle = 0;
@@ -311,6 +340,8 @@ void atmega32u4_t::soft_reset(bool power_on)
     }
 
     peripheral_queue.clear();
+    if(is_328p())
+        peripheral_queue.schedule(watchdog_next_cycle, PQ_WATCHDOG);
     if(keep_eeprom_write)
         peripheral_queue.schedule(cycle_count + eeprom_program_cycles, PQ_EEPROM);
     if(jumperly_reset)

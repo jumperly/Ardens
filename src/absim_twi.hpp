@@ -53,6 +53,9 @@ void atmega32u4_t::twi_handle_prr0(uint8_t x)
 {
     if(x & PRTWI)
     {
+        // A PRR0.TWI shutdown invalidates a deferred host ACK even if the
+        // firmware immediately powers TWI on again before the host polls it.
+        if(jumperly_twi_host_detached) ++jumperly_twi_epoch;
         twi_busy = false;
         twi_pending = TWI_PENDING_NONE;
         twi_done_cycle = UINT64_MAX;
@@ -76,6 +79,9 @@ static bool twi_wait_for_link_response(atmega32u4_t& cpu)
 
 void atmega32u4_t::update_twi()
 {
+    // The host is resolving an ACK/read with a firmware target, which may be
+    // stretching SCL. Only PQ_TWI is deferred; CPU and other peripherals tick.
+    if(jumperly_twi_host_detached) return;
     if(!twi_busy)
         return;
 
@@ -249,6 +255,13 @@ void atmega32u4_t::twi_handle_st_twcr(
     uint8_t old = cpu.data[reg::addr::TWCR];
     uint8_t kept_flags = old & TWWC;
     uint8_t nw = uint8_t(x & (TWINT | TWEA | TWSTA | TWSTO | TWEN | TWIE));
+    // TWINT/START/STOP/TWEN=0 can replace an in-flight host transfer with
+    // exactly the same pending enum. Only those commands invalidate its
+    // deferred ACK token. Changing TWIE/TWEA without TWINT is benign and
+    // must not strand the old byte with no new PQ_TWI event to complete it.
+    if(cpu.jumperly_twi_host_detached &&
+       (!(nw & TWEN) || (nw & (TWINT | TWSTA | TWSTO))))
+        ++cpu.jumperly_twi_epoch;
 
     if(!(nw & TWEN))
     {
@@ -409,6 +422,16 @@ bool atmega32u4_t::twi_slave_can_address(uint8_t address, bool general_call) con
     return twi_slave_claims_address(address, general_call);
 }
 
+bool atmega32u4_t::twi_slave_ready() const
+{
+    // At every addressed receive/transmit phase hardware stretches SCL while
+    // TWINT=1. Only a guest TWCR write with TWINT=1 clears the flag and
+    // releases the clock. A disabled TWI unit must not pin its peer forever.
+    return !(data[reg::addr::TWCR] & TWINT) ||
+        !(data[reg::addr::TWCR] & TWEN) ||
+        (data[reg::addr::PRR0] & PRTWI);
+}
+
 bool atmega32u4_t::twi_slave_address(uint8_t address, bool read, bool general_call)
 {
     update_twi();
@@ -443,7 +466,9 @@ bool atmega32u4_t::twi_slave_address(uint8_t address, bool read, bool general_ca
 bool atmega32u4_t::twi_slave_write(uint8_t data)
 {
     update_twi();
-    if(twi_mode != TWI_MODE_SLAVE_RX)
+    if(twi_mode != TWI_MODE_SLAVE_RX ||
+       (this->data[reg::addr::PRR0] & PRTWI) ||
+       !(this->data[reg::addr::TWCR] & TWEN))
         return false;
 
     this->data[reg::addr::TWDR] = data;
@@ -458,14 +483,18 @@ bool atmega32u4_t::twi_slave_write(uint8_t data)
 uint8_t atmega32u4_t::twi_slave_read(bool master_ack)
 {
     update_twi();
-    if(twi_mode != TWI_MODE_SLAVE_TX)
+    if(twi_mode != TWI_MODE_SLAVE_TX ||
+       (this->data[reg::addr::PRR0] & PRTWI) ||
+       !(this->data[reg::addr::TWCR] & TWEN))
         return 0xff;
 
     uint8_t data = this->data[reg::addr::TWDR];
-    if(master_ack)
+    if(!master_ack)
+        twi_finish_status(0xc0); // Master NACKed the transmitted byte.
+    else if(this->data[reg::addr::TWCR] & TWEA)
         twi_finish_status(0xb8);
     else
-        twi_finish_status((this->data[reg::addr::TWCR] & TWEA) ? 0xc8 : 0xc0);
+        twi_finish_status(0xc8); // Slave's last byte (TWEA=0), master ACKed.
     return data;
 }
 
