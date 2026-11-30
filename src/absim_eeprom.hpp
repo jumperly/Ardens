@@ -7,6 +7,8 @@ void atmega32u4_t::eeprom_handle_st_eecr(
     atmega32u4_t& cpu, uint16_t ptr, uint8_t x)
 {
     assert(ptr == reg::addr::EECR);
+    cpu.update_eeprom();
+    cpu.eeprom_prev_cycle = cpu.cycle_count;
 
     constexpr uint8_t EEMPE = reg::bit::EECR::EEMPE;
     constexpr uint8_t EEPE = reg::bit::EECR::EEPE;
@@ -70,6 +72,14 @@ void atmega32u4_t::eeprom_handle_st_eecr(
         }
     }
 
+    if(cpu.eeprom_program_cycles != 0)
+    {
+        // EEPE cannot be cleared by software, and reads are disabled while a
+        // write is in progress (including a write surviving reset).
+        x |= EEPE;
+        x &= ~EERE;
+    }
+
     if(x & EERE)
     {
         x &= ~EERE;
@@ -80,9 +90,10 @@ void atmega32u4_t::eeprom_handle_st_eecr(
     }
 
     eecr = x;
+    cpu.schedule_interrupt_check();
 }
 
-ARDENS_FORCEINLINE void atmega32u4_t::update_eeprom()
+void atmega32u4_t::update_eeprom()
 {
     if(!eeprom_busy)
         return;
@@ -126,6 +137,7 @@ ARDENS_FORCEINLINE void atmega32u4_t::update_eeprom()
             eeprom_modified = true;
             eeprom_dirty = true;
             eeprom_modified_bytes.set(eeprom_write_addr);
+            schedule_interrupt_check();
         }
         else
         {

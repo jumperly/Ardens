@@ -9,7 +9,7 @@ void atmega32u4_t::reset()
 {
     cycle_count = 0;
 
-    soft_reset();
+    soft_reset(true);
 
     // power-on reset flag
     data[reg::addr::MCUSR] |= reg::bit::MCUSR::PORF;
@@ -124,8 +124,14 @@ void atmega32u4_t::reset()
     }
 }
 
-void atmega32u4_t::soft_reset()
+void atmega32u4_t::soft_reset(bool power_on)
 {
+    // EEPROM programming has its own timing. RESET/WDT with power present
+    // must finish an already started write, at the original deadline.
+    if(!power_on)
+        update_eeprom();
+    bool keep_eeprom_write = !power_on && eeprom_program_cycles != 0;
+
     // clear all registers and RAM, reset state
 
     // preserve button pins
@@ -232,10 +238,15 @@ void atmega32u4_t::soft_reset()
 
     eeprom_prev_cycle = cycle_count;
     eeprom_clear_eempe_cycles = 0;
-    eeprom_write_addr = 0;
-    eeprom_write_data = 0;
-    eeprom_program_cycles = 0;
-    eeprom_busy = false;
+    if(!keep_eeprom_write)
+    {
+        eeprom_write_addr = 0;
+        eeprom_write_data = 0;
+        eeprom_program_cycles = 0;
+    }
+    eeprom_busy = keep_eeprom_write;
+    if(keep_eeprom_write)
+        data[reg::addr::EECR] = reg::bit::EECR::EEPE;
 
     adc_prev_cycle = cycle_count;
     adc_prescaler_cycle = 0;
@@ -271,6 +282,10 @@ void atmega32u4_t::soft_reset()
     data[reg::addr::OSCCAL] = 0x6d;
 
     peripheral_queue.clear();
+    if(keep_eeprom_write)
+        peripheral_queue.schedule(cycle_count + eeprom_program_cycles, PQ_EEPROM);
+    if(jumperly_reset)
+        jumperly_reset(*this);
 }
 
 }

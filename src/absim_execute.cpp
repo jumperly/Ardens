@@ -184,7 +184,7 @@ uint32_t instr_nop(atmega32u4_t& cpu, avr_instr_t i)
 
 uint32_t instr_unknown(atmega32u4_t& cpu, avr_instr_t i)
 {
-    (void)cpu;
+    cpu.autobreak(AB_UNKNOWN_INSTR);
     (void)i;
     return 1;
 }
@@ -1025,10 +1025,38 @@ uint32_t instr_bclr(atmega32u4_t& cpu, avr_instr_t i)
     return 1;
 }
 
+// On ATmega32U4 the bit instructions address a single bit, including in
+// write-one-to-clear flags and the write-one-to-toggle PIN registers.
+// Ordinary register writes (OUT, STS, etc.) still use the full byte.
+template<bool merged>
+ARDENS_FORCEINLINE static void write_io_bit(atmega32u4_t& cpu, avr_instr_t i, bool set)
+{
+    switch(i.dst + 32)
+    {
+    case reg::addr::PINB:
+    case reg::addr::PINC:
+    case reg::addr::PIND:
+    case reg::addr::PINE:
+    case reg::addr::PINF:
+    case reg::addr::TIFR0:
+    case reg::addr::TIFR1:
+    case reg::addr::TIFR3:
+    case reg::addr::TIFR4:
+    case reg::addr::PCIFR:
+    case reg::addr::EIFR:
+        cpu.st_ior<merged>(i.dst, set ? i.src : 0);
+        break;
+    default:
+        uint8_t x = cpu.ld_ior<merged>(i.dst);
+        cpu.st_ior<merged>(i.dst, set ? x | i.src : x & ~i.src);
+        break;
+    }
+}
+
 template<bool merged>
 ARDENS_FORCEINLINE static uint32_t instr_sbi(atmega32u4_t& cpu, avr_instr_t i)
 {
-    cpu.st_ior<merged>(i.dst, cpu.ld_ior<merged>(i.dst) | i.src);
+    write_io_bit<merged>(cpu, i, true);
     cpu.pc += 1;
     return 2;
 }
@@ -1038,7 +1066,7 @@ uint32_t instr_merged_sbi(atmega32u4_t& cpu, avr_instr_t i) { return instr_sbi<t
 template<bool merged>
 ARDENS_FORCEINLINE static uint32_t instr_cbi(atmega32u4_t& cpu, avr_instr_t i)
 {
-    cpu.st_ior<merged>(i.dst, cpu.ld_ior<merged>(i.dst) & ~i.src);
+    write_io_bit<merged>(cpu, i, false);
     cpu.pc += 1;
     return 2;
 }

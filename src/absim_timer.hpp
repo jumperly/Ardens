@@ -293,6 +293,14 @@ static void timer0_advance_ticks(atmega32u4_t& cpu, uint64_t ticks)
                         tifr |= reg::bit::TIFR0::TOV0;
                     tcnt = 0;
                 }
+                // Latch the compare buffers at the PWM cycle boundary.
+                if(timer.update_ocrN_at_top)
+                {
+                    timer.ocrNa = ocrNa = timer.ocrNa_buffer;
+                    timer.ocrNb = ocrNb = timer.ocrNb_buffer;
+                    process_wgm8(timer0_wgm(cpu), timer.top, timer.tov, ocrNa);
+                    top = timer.top;
+                }
             }
         }
         if(tcnt == ocrNa)

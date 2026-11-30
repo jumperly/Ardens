@@ -98,6 +98,8 @@ void atmega32u4_t::update_twi()
         break;
 
     case TWI_PENDING_STOP:
+        if(jumperly_i2c)
+            jumperly_i2c(*this, 3, 0);
         if(twi_adapter)
             twi_adapter->on_local_stop(twi_adapter_endpoint);
         twi_busy = false;
@@ -121,6 +123,8 @@ void atmega32u4_t::update_twi()
         if(result.pending && twi_wait_for_link_response(*this))
             return;
         bool ack = result.ack;
+        if(jumperly_i2c)
+            ack = jumperly_i2c(*this, 0, (twi_address << 1) | twi_reading) != 0;
         if(twi_reading)
         {
             twi_mode = ack ? TWI_MODE_MASTER_RX : TWI_MODE_IDLE;
@@ -143,6 +147,8 @@ void atmega32u4_t::update_twi()
         if(result.pending && twi_wait_for_link_response(*this))
             return;
         bool ack = result.ack;
+        if(jumperly_i2c)
+            ack = jumperly_i2c(*this, 1, data[reg::addr::TWDR]) != 0;
         twi_finish_status(ack ? 0x28 : 0x30);
         break;
     }
@@ -155,7 +161,8 @@ void atmega32u4_t::update_twi()
             i2c_link_adapter_t::result_t{};
         if(result.pending && twi_wait_for_link_response(*this))
             return;
-        data[reg::addr::TWDR] = result.data;
+        data[reg::addr::TWDR] = jumperly_i2c ?
+            uint8_t(jumperly_i2c(*this, 2, master_ack)) : result.data;
         twi_finish_status((data[reg::addr::TWCR] & TWEA) ? 0x50 : 0x58);
         break;
     }
