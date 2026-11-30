@@ -63,7 +63,7 @@ void atmega32u4_t::reset()
         st_handlers[i] = timer0_handle_st_regs;
     st_handlers[reg::addr::TCNT0] = timer0_handle_st_tcnt;
 
-    for(int i = reg::addr::TCCR1A; i <= reg::addr::OCR1CH; ++i)
+    for(int i = reg::addr::TCCR1A; i <= (is_328p() ? reg::addr::OCR1BH : reg::addr::OCR1CH); ++i)
         st_handlers[i] = timer1_handle_st_regs;
     for(int i = reg::addr::TCCR3A; i <= reg::addr::OCR3CH; ++i)
         st_handlers[i] = timer3_handle_st_regs;
@@ -97,7 +97,7 @@ void atmega32u4_t::reset()
     st_handlers[reg::addr::TIMSK3] = st_handler_timsk;
     st_handlers[reg::addr::TIMSK4] = st_handler_timsk;
 
-    for(int i = reg::addr::TCNT1L; i <= reg::addr::OCR1CH; ++i)
+    for(int i = reg::addr::TCNT1L; i <= (is_328p() ? reg::addr::OCR1BH : reg::addr::OCR1CH); ++i)
         ld_handlers[i] = timer1_handle_ld_regs;
     for(int i = reg::addr::TCNT3L; i <= reg::addr::OCR3CH; ++i)
         ld_handlers[i] = timer3_handle_ld_regs;
@@ -121,6 +121,23 @@ void atmega32u4_t::reset()
     {
         st_handlers[i] = usb_st_handler;
         ld_handlers[i] = usb_ld_handler;
+    }
+    if(is_328p())
+    {
+        // Never allow an overlapping Timer4 handler to claim a USART0 register.
+        for(unsigned i = 0; i < 256; ++i)
+            if(!data_address_valid(i)) ld_handlers[i] = nullptr, st_handlers[i] = nullptr;
+        for(unsigned i = reg::addr::UCSR0A; i <= reg::addr::UDR0; ++i)
+            ld_handlers[i] = nullptr, st_handlers[i] = nullptr;
+        st_handlers[reg::addr::DDRC] = nullptr;
+        st_handlers[reg::addr::PORTC] = nullptr;
+        ld_handlers[reg::addr::PIND] = nullptr;
+        for(unsigned i = reg::addr::TCCR2A; i <= reg::addr::OCR2B; ++i)
+            st_handlers[i] = timer2_handle_st_regs;
+        st_handlers[reg::addr::TCNT2] = timer2_handle_st_tcnt;
+        ld_handlers[reg::addr::TCNT2] = timer0_handle_ld_tcnt;
+        st_handlers[reg::addr::TIFR2] = timer2_handle_st_tifr;
+        st_handlers[reg::addr::TIMSK2] = st_handler_timsk;
     }
 }
 
@@ -168,6 +185,8 @@ void atmega32u4_t::soft_reset(bool power_on)
     prev_sreg = 0;
 
     timer0 = {};
+    timer2 = {};
+    timer2_prescaler_cycle = 0;
     timer1 = {};
     timer3 = {};
     timer4 = {};
@@ -264,7 +283,7 @@ void atmega32u4_t::soft_reset(bool power_on)
     min_stack = 0xffff;
     pushed_at_least_once = false;
 
-    reset_usb();
+    if(!is_328p()) reset_usb();
 
     spm_prev_cycle = cycle_count;
     spm_busy = false;
@@ -280,6 +299,16 @@ void atmega32u4_t::soft_reset(bool power_on)
     peripheral_queue.schedule(watchdog_next_cycle, PQ_WATCHDOG);
 
     data[reg::addr::OSCCAL] = 0x6d;
+    if(is_328p())
+    {
+        data[reg::addr::PORTB] = data[reg::addr::PORTD] = 0;
+        data[reg::addr::SPL] = 0xff;
+        data[reg::addr::SPH] = 0x08;
+        data[reg::addr::UCSR0A] = 0x20;
+        data[reg::addr::UCSR0C] = 0x06;
+        for(unsigned i = 0x20; i < 0x100; ++i)
+            if(!data_address_valid(i)) data[i] = 0;
+    }
 
     peripheral_queue.clear();
     if(keep_eeprom_write)

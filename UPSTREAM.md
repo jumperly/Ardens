@@ -55,5 +55,13 @@ regression suite, including USB CDC, USART1, ADC/PWM, SPI/TWI, EEPROM and
 mixed AVR/ESP simulations. The fork smoke test checks the actual WASM directly
 without needing private fixtures.
 
-Only ATmega32U4 is supported by this ABI today. ATmega328P, ATmega2560 and
-ATtiny85 require separate device implementations and regression tests.
+The ATmega328P patch depends on the integrated host ABI. The shared AVR5
+interpreter selects a device profile using avr_new_device(0 = ATmega32U4,
+1 = ATmega328P); avr_new() remains compatible. ATmega328P has 2 KiB SRAM,
+32 KiB flash, 1 KiB EEPROM, PORTB/C/D, USART0, INT0/1 and PCINT0/1/2,
+Timer0/1/2, ADC0-7, and SPI/TWI master support. The standalone model runs
+at 16 MHz, without bootloader or USB controller on 328P. PWM is represented
+as frequency and duty. Asynchronous Timer2, full alternate-function pin
+multiplexing, input capture, analog comparator, external AREF, ADC
+temperature sensing/auto-trigger and full power/fuse behavior remain
+outside the beta scope. ATmega2560 and ATtiny85 require separate profiles.

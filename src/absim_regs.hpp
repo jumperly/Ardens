@@ -185,6 +185,25 @@ namespace addr
     static constexpr uint8_t UEBCLX  = 0xf2;
     static constexpr uint8_t UEBCHX  = 0xf3;
     static constexpr uint8_t UEINT   = 0xf4;
+
+    // ATmega328P-only registers. USART0 overlaps 32U4 Timer4 addresses;
+    // the device profile selects which peripheral owns them.
+    static constexpr uint8_t TIFR2  = 0x37;
+    static constexpr uint8_t PCMSK1 = 0x6c;
+    static constexpr uint8_t PCMSK2 = 0x6d;
+    static constexpr uint8_t TIMSK2 = 0x70;
+    static constexpr uint8_t TCCR2A = 0xb0;
+    static constexpr uint8_t TCCR2B = 0xb1;
+    static constexpr uint8_t TCNT2  = 0xb2;
+    static constexpr uint8_t OCR2A  = 0xb3;
+    static constexpr uint8_t OCR2B  = 0xb4;
+    static constexpr uint8_t ASSR   = 0xb6;
+    static constexpr uint8_t UCSR0A = 0xc0;
+    static constexpr uint8_t UCSR0B = 0xc1;
+    static constexpr uint8_t UCSR0C = 0xc2;
+    static constexpr uint8_t UBRR0L = 0xc4;
+    static constexpr uint8_t UBRR0H = 0xc5;
+    static constexpr uint8_t UDR0   = 0xc6;
 }
 
 namespace bit

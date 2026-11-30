@@ -22,11 +22,19 @@ constexpr Pin pins[] = {
     {},{},{},{},{},{},{addr::PIND,5},
 };
 constexpr uint8_t ports[] = {addr::PINB,addr::PINC,addr::PIND,addr::PINE,addr::PINF};
+// Arduino standard/eightanaloginputs numbering. ADC6/7 have no digital pads.
+constexpr Pin pins328p[] = {
+    {addr::PIND,0},{addr::PIND,1},{addr::PIND,2},{addr::PIND,3},
+    {addr::PIND,4},{addr::PIND,5},{addr::PIND,6},{addr::PIND,7},
+    {addr::PINB,0},{addr::PINB,1},{addr::PINB,2},{addr::PINB,3},
+    {addr::PINB,4},{addr::PINB,5},{addr::PINC,0},{addr::PINC,1},
+    {addr::PINC,2},{addr::PINC,3},{addr::PINC,4},{addr::PINC,5},
+};
 struct Avr {
     enum Bus : uint32_t { NONE, I2C, SPI, ADC, RESET };
     atmega32u4_t cpu{};
     std::array<uint8_t,31> inputs{};
-    uint8_t last_pinb = 0, last_pind = 0, last_pine = 0;
+    uint8_t last_pinb = 0, last_pinc = 0, last_pind = 0, last_pine = 0;
     size_t serial_pos = 0;
     std::deque<uint8_t> uart_tx, uart_rx, usb_rx;
     uint64_t tx_done = 0;
@@ -36,11 +44,12 @@ struct Avr {
     Bus pending = NONE, ready = NONE;
     uint32_t arg0 = 0, arg1 = 0, result = 0;
     bool i2c_active = false;
-    Avr() {
+    explicit Avr(avr_device_t device = avr_device_t::atmega32u4) {
+        cpu.device = device;
         inputs.fill(2);
         cpu.fuse_lo = 0xff;
-        cpu.fuse_hi = 0xd9; // Direct application reset; no Caterina bootloader.
-        cpu.fuse_ext = 0xcb;
+        cpu.fuse_hi = cpu.is_328p() ? 0xdf : 0xd9; // Direct application reset.
+        cpu.fuse_ext = cpu.is_328p() ? 0xfd : 0xcb;
         cpu.prog.fill(0xff);
         cpu.reset();
         cpu.jumperly_owner = this;
@@ -58,6 +67,12 @@ struct Avr {
             static_cast<Avr*>(c.jumperly_owner)->reset_ports(true);
         };
         reset_ports();
+    }
+    unsigned uart_port() const { return cpu.is_328p() ? 0 : 1; }
+    unsigned pin_count() const { return cpu.is_328p() ? std::size(pins328p) : std::size(pins); }
+    Pin pin(unsigned gpio) const {
+        if(gpio >= pin_count()) return {};
+        return cpu.is_328p() ? pins328p[gpio] : pins[gpio];
     }
     void request(Bus kind, uint32_t x = 0, uint32_t y = 0) {
         pending = kind;
@@ -91,7 +106,7 @@ struct Avr {
             uint32_t elapsed = uint32_t(cpu.cycle_count - cpu.adc_prev_cycle);
             uint32_t ticks = (cpu.adc_prescaler_cycle + elapsed) / prescaler;
             if(cpu.adc_cycle + ticks >= 13) {
-                uint32_t mux = (cpu.data[addr::ADMUX] & 31) | (cpu.data[addr::ADCSRB] & 32);
+                uint32_t mux = cpu.adc_mux();
                 request(ADC, mux, cpu.data[addr::ADMUX] >> 6);
             }
         }
@@ -125,38 +140,38 @@ struct Avr {
         cpu.jumperly_blocked = false;
         cpu.data[addr::PORTB] = cpu.data[addr::PORTD] = 0;
         cpu.data[addr::SPL] = 0xff;
-        cpu.data[addr::SPH] = 0x0a;
+        cpu.data[addr::SPH] = cpu.is_328p() ? 0x08 : 0x0a;
         cpu.ld_handlers[addr::PIND] = nullptr;
         cpu.serial_bytes.clear();
         uart_tx.clear(); uart_rx.clear(); usb_rx.clear();
         tx_shift = tx_buffer = -1;
         tx_done = 0;
-        cpu.data[addr::UCSR1A] = 0x20;
-        cpu.data[addr::UCSR1C] = 0x06;
-        last_pinb = last_pind = last_pine = 0;
+        cpu.data[cpu.uart_base()] = 0x20;
+        cpu.data[cpu.uart_base() + 2] = 0x06;
+        last_pinb = last_pinc = last_pind = last_pine = 0;
         cpu.st_handlers[addr::EIFR] = cpu.st_handlers[addr::PCIFR] =
             [](atmega32u4_t& c,uint16_t p,uint8_t v) { c.data[p] &= ~v; };
-        cpu.st_handlers[addr::UCSR1A] = [](atmega32u4_t& c,uint16_t p,uint8_t v) {
+        cpu.st_handlers[cpu.uart_base()] = [](atmega32u4_t& c,uint16_t p,uint8_t v) {
             c.data[p] = (c.data[p] & 0xfc & ~(v & 0x40)) | (v & 3);
         };
-        cpu.st_handlers[addr::UCSR1B] = [](atmega32u4_t& c,uint16_t p,uint8_t v) {
+        cpu.st_handlers[cpu.uart_base() + 1] = [](atmega32u4_t& c,uint16_t p,uint8_t v) {
             c.data[p] = v;
             if(!(v & 0x10)) {
                 static_cast<Avr*>(c.jumperly_owner)->uart_rx.clear();
-                c.data[addr::UCSR1A] &= ~0x98;
+                c.data[c.uart_base()] &= ~0x98;
             }
             c.schedule_interrupt_check();
         };
-        cpu.st_handlers[addr::UDR1] = [](atmega32u4_t& c,uint16_t p,uint8_t v) {
+        cpu.st_handlers[cpu.uart_base() + 6] = [](atmega32u4_t& c,uint16_t p,uint8_t v) {
             auto& a = *static_cast<Avr*>(c.jumperly_owner);
-            if(!(c.data[addr::UCSR1B] & 8)) return;
-            c.data[addr::UCSR1A] &= ~0x60;
+            if(!(c.data[c.uart_base() + 1] & 8)) return;
+            c.data[c.uart_base()] &= ~0x60;
             a.tx_buffer = v;
             a.service_uart();
         };
-        cpu.ld_handlers[addr::UDR1] = [](atmega32u4_t& c,uint16_t p) {
+        cpu.ld_handlers[cpu.uart_base() + 6] = [](atmega32u4_t& c,uint16_t p) {
             uint8_t v = c.data[p];
-            c.data[addr::UCSR1A] &= ~0x98;
+            c.data[c.uart_base()] &= ~0x98;
             return v;
         };
         serial_pos = 0;
@@ -164,11 +179,11 @@ struct Avr {
         if(stop_i2c) request(RESET);
     }
     uint32_t baud_divisor() const {
-        return (cpu.data[addr::UCSR1A] & 2 ? 8 : 16) *
-            (1 + cpu.data[addr::UBRR1L] + ((cpu.data[addr::UBRR1H] & 15) << 8));
+        return (cpu.data[cpu.uart_base()] & 2 ? 8 : 16) *
+            (1 + cpu.data[cpu.uart_base() + 4] + ((cpu.data[cpu.uart_base() + 5] & 15) << 8));
     }
     void service_uart() {
-        auto& status = cpu.data[addr::UCSR1A];
+        auto& status = cpu.data[cpu.uart_base()];
         bool changed = false;
         if(tx_shift >= 0 && cpu.cycle_count >= tx_done) {
             uart_tx.push_back(uint8_t(tx_shift));
@@ -182,8 +197,8 @@ struct Avr {
             status |= 0x20;
             changed = true;
         } else if(tx_shift < 0 && changed) status |= 0x40;
-        if(!uart_rx.empty() && (cpu.data[addr::UCSR1B] & 0x10) && !(status & 0x80)) {
-            cpu.data[addr::UDR1] = uart_rx.front();
+        if(!uart_rx.empty() && (cpu.data[cpu.uart_base() + 1] & 0x10) && !(status & 0x80)) {
+            cpu.data[cpu.uart_base() + 6] = uart_rx.front();
             uart_rx.pop_front();
             status |= 0x80;
             changed = true;
@@ -206,19 +221,70 @@ struct Avr {
         usb_update_endpoint_interrupts(cpu);
     }
     uint32_t drive(unsigned gpio) const {
-        if(gpio >= std::size(pins) || !pins[gpio].reg) return 0;
-        auto p = pins[gpio];
+        auto p = pin(gpio);
+        if(!p.reg) return 0;
         auto mask = 1u << p.bit;
         bool high = cpu.data[p.reg+2] & mask;
-        if(cpu.data[p.reg+1] & mask) return high ? 2 : 1;
+        if(cpu.data[p.reg+1] & mask) {
+            // Non-PWM output-compare modes use the timer output latch, not PORT.
+            if(cpu.is_328p()) {
+                auto compare = compare_output(gpio);
+                if(compare >= 0) high = compare != 0;
+            }
+            return high ? 2 : 1;
+        }
         return high && !(cpu.data[addr::MCUCR] & 0x10) ? 3 : 0;
+    }
+    int compare_output(unsigned gpio) const {
+        unsigned control = 0, shift = 0;
+        bool level = false, pwmMode = false, powered = true;
+        if(gpio == 5 || gpio == 6) {
+            control = addr::TCCR0A; shift = gpio == 6 ? 6 : 4;
+            auto& t = cpu.timer0;
+            level = gpio == 6 ? t.ocA : t.ocB;
+            pwmMode = t.phase_correct || t.fast_pwm;
+            powered = !(cpu.data[addr::PRR0] & 0x20);
+        } else if(gpio == 9 || gpio == 10) {
+            control = addr::TCCR1A; shift = gpio == 9 ? 6 : 4;
+            auto& t = cpu.timer1;
+            level = gpio == 9 ? t.ocA : t.ocB;
+            pwmMode = t.phase_correct || t.fast_pwm;
+            powered = !(cpu.data[addr::PRR0] & 8);
+        } else if(gpio == 3 || gpio == 11) {
+            control = addr::TCCR2A; shift = gpio == 11 ? 6 : 4;
+            auto& t = cpu.timer2;
+            level = gpio == 11 ? t.ocA : t.ocB;
+            pwmMode = t.phase_correct || t.fast_pwm;
+            powered = !(cpu.data[addr::PRR0] & 0x40);
+        } else return -1;
+        return powered && !pwmMode && ((cpu.data[control] >> shift) & 3) ? int(level) : -1;
     }
     Pwm pwm(unsigned gpio) const {
         if(drive(gpio) == 0 || drive(gpio) == 3) return {};
         uint32_t divider = 0, top = 0, compare = 0, com = 0;
         bool phase = false, fast = false;
         double clock = 16000000;
-        if(gpio == 3 || gpio == 11) {
+        if(cpu.is_328p()) {
+            if(gpio == 5 || gpio == 6) {
+                if(cpu.data[addr::PRR0] & 0x20) return {};
+                auto& t = cpu.timer0;
+                divider = t.divider; top = t.top; phase = t.phase_correct; fast = t.fast_pwm;
+                compare = gpio == 6 ? t.ocrNa : t.ocrNb;
+                com = (cpu.data[addr::TCCR0A] >> (gpio == 6 ? 6 : 4)) & 3;
+            } else if(gpio == 9 || gpio == 10) {
+                if(cpu.data[addr::PRR0] & 8) return {};
+                auto& t = cpu.timer1;
+                divider = t.divider; top = t.top; phase = t.phase_correct; fast = t.fast_pwm;
+                compare = gpio == 9 ? t.ocrNa : t.ocrNb;
+                com = (cpu.data[addr::TCCR1A] >> (gpio == 9 ? 6 : 4)) & 3;
+            } else if(gpio == 3 || gpio == 11) {
+                if((cpu.data[addr::PRR0] & 0x40) || (cpu.data[addr::ASSR] & 0x20)) return {};
+                auto& t = cpu.timer2;
+                divider = t.divider; top = t.top; phase = t.phase_correct; fast = t.fast_pwm;
+                compare = gpio == 11 ? t.ocrNa : t.ocrNb;
+                com = (cpu.data[addr::TCCR2A] >> (gpio == 11 ? 6 : 4)) & 3;
+            }
+        } else if(gpio == 3 || gpio == 11) {
             if(cpu.data[addr::PRR0] & 0x20) return {};
             auto& t = cpu.timer0;
             divider = t.divider; top = t.top; phase = t.phase_correct; fast = t.fast_pwm;
@@ -245,6 +311,12 @@ struct Avr {
             divider = t.divider; top = t.top; phase = t.phase_correct; fast = !phase;
             if(cpu.pll_num12) clock *= cpu.pll_num12 / 12.0;
         }
+        // Fast PWM mode 7 (OCRnA as TOP): OCnA may toggle at each
+        // compare match. Its output period is twice the timer period.
+        if(cpu.is_328p() && divider && com == 1 && fast &&
+           ((gpio == 6 && (cpu.data[addr::TCCR0A] & 3) == 3 && (cpu.data[addr::TCCR0B] & 8)) ||
+            (gpio == 11 && (cpu.data[addr::TCCR2A] & 3) == 3 && (cpu.data[addr::TCCR2B] & 8))))
+            return {clock / (2.0 * divider * (top + 1.0)), 0.5};
         if(!divider || !top || com < 2 || (!fast && !phase)) return {};
         double period = phase ? 2.0 * top : top + 1.0;
         double duty = phase ? double(compare) / top : (compare + 1.0) / (top + 1.0);
@@ -256,8 +328,8 @@ struct Avr {
     }
     void refresh_inputs() {
         for(auto p : ports) cpu.data[p] = 0;
-        for(unsigned gpio=0; gpio<std::size(pins); ++gpio) {
-            auto p = pins[gpio];
+        for(unsigned gpio=0; gpio<pin_count(); ++gpio) {
+            auto p = pin(gpio);
             if(!p.reg) continue;
             auto d = drive(gpio);
             if(d == 2 || (d != 1 && (inputs[gpio] == 1 || (inputs[gpio] == 2 && d == 3))))
@@ -273,19 +345,32 @@ struct Avr {
                (mode == 2 && before && !now) || (mode == 3 && !before && now))
                 cpu.data[addr::EIFR] |= uint8_t(1u << bit);
         };
-        for(unsigned n=0; n<4; ++n)
-            irq(n, (cpu.data[addr::EICRA] >> (2*n)) & 3,
-                last_pind & (1u << n), pd & (1u << n));
-        irq(6, (cpu.data[addr::EICRB] >> 4) & 3, last_pine & 0x40, pe & 0x40);
+        auto pc = cpu.data[addr::PINC];
+        if(cpu.is_328p()) {
+            for(unsigned n=0; n<2; ++n)
+                irq(n, (cpu.data[addr::EICRA] >> (2*n)) & 3,
+                    last_pind & (1u << (n+2)), pd & (1u << (n+2)));
+            if((last_pinc ^ pc) & cpu.data[addr::PCMSK1]) cpu.data[addr::PCIFR] |= 2;
+            if((last_pind ^ pd) & cpu.data[addr::PCMSK2]) cpu.data[addr::PCIFR] |= 4;
+        } else {
+            for(unsigned n=0; n<4; ++n)
+                irq(n, (cpu.data[addr::EICRA] >> (2*n)) & 3,
+                    last_pind & (1u << n), pd & (1u << n));
+            irq(6, (cpu.data[addr::EICRB] >> 4) & 3, last_pine & 0x40, pe & 0x40);
+        }
         if((last_pinb ^ pb) & cpu.data[addr::PCMSK0]) cpu.data[addr::PCIFR] |= 1;
-        last_pinb = pb; last_pind = pd; last_pine = pe;
+        last_pinb = pb; last_pinc = pc; last_pind = pd; last_pine = pe;
         if((cpu.data[addr::SREG] & 0x80) &&
            (cpu.data[addr::EIMSK] ||
             (cpu.data[addr::PCIFR] & cpu.data[addr::PCICR])))
             cpu.schedule_interrupt_check();
     }
-    std::array<uint8_t,11> outputs() const {
-        std::array<uint8_t,11> v{};
+    std::array<uint8_t,31> outputs() const {
+        std::array<uint8_t,31> v{};
+        if(cpu.is_328p()) {
+            for(unsigned i=0; i<pin_count(); ++i) v[i] = uint8_t(drive(i));
+            return v;
+        }
         unsigned i=0;
         for(auto p : ports) {
             v[i++] = cpu.data[p+1];
@@ -299,6 +384,10 @@ struct Avr {
 
 extern "C" {
 Avr* avr_new() { return new Avr(); }
+Avr* avr_new_device(uint32_t device) {
+    if(device > uint32_t(avr_device_t::atmega328p)) return nullptr;
+    return new Avr(static_cast<avr_device_t>(device));
+}
 void avr_delete(Avr* a) { delete a; }
 int avr_load(Avr* a, const uint8_t* data, uint32_t len) {
     if(len != a->cpu.prog.size()) return 0;
@@ -325,28 +414,28 @@ void avr_gpio_input(Avr* a, uint32_t gpio, uint32_t level) {
     if(gpio < a->inputs.size() && level <= 2) a->inputs[gpio] = uint8_t(level);
 }
 int avr_uart_take(Avr* a, uint32_t port) {
-    if(port == 1) {
+    if(port == a->uart_port()) {
         if(a->uart_tx.empty()) return -1;
         int v = a->uart_tx.front();
         a->uart_tx.pop_front();
         return v;
     }
-    if(port != 3) return -1;
+    if(port != 3 || a->cpu.is_328p()) return -1;
     auto& bytes = a->cpu.serial_bytes;
     if(a->serial_pos < bytes.size()) return bytes[a->serial_pos++];
     bytes.clear(); a->serial_pos = 0;
     return -1;
 }
 void avr_uart_write(Avr* a, uint32_t port, uint32_t byte) {
-    if(port == 3) a->usb_rx.push_back(uint8_t(byte));
-    if(port == 1 && (a->cpu.data[addr::UCSR1B] & 0x10)) {
+    if(port == 3 && !a->cpu.is_328p()) a->usb_rx.push_back(uint8_t(byte));
+    if(port == a->uart_port() && (a->cpu.data[a->cpu.uart_base() + 1] & 0x10)) {
         // Bound host injection batches (the serial monitor can submit a whole line).
         if(a->uart_rx.size() < 1024) a->uart_rx.push_back(uint8_t(byte));
-        else a->cpu.data[addr::UCSR1A] |= 0x08;
+        else a->cpu.data[a->cpu.uart_base()] |= 0x08;
     }
 }
 uint32_t avr_uart_baud(Avr* a) {
-    return (a->cpu.data[addr::UCSR1B] & 0x18) ? 16000000u / a->baud_divisor() : 0;
+    return (a->cpu.data[a->cpu.uart_base() + 1] & 0x18) ? 16000000u / a->baud_divisor() : 0;
 }
 uint32_t avr_run(Avr* a, uint32_t budget) {
     auto& c = a->cpu;
@@ -356,7 +445,7 @@ uint32_t avr_run(Avr* a, uint32_t budget) {
     auto pwm_before = a->pwms();
     while(!a->halted && c.cycle_count-start < budget) {
         a->service_uart();
-        a->service_usb();
+        if(!c.is_328p()) a->service_usb();
         a->refresh_inputs();
         auto previous = c.cycle_count;
         auto spi = c.spi_transmit_zero_cycle;
