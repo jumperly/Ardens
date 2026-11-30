@@ -75,6 +75,8 @@ struct pqueue
         return least_cycle;
     }
 
+    uint64_t scheduled_cycle(pqueue_type type) const { return cycles[type]; }
+
     ARDENS_FORCEINLINE void pop()
     {
         scheduled &= ~(1 << least_index);

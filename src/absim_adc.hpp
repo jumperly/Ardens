@@ -1,12 +1,23 @@
 #include "absim.hpp"
 
-// TODO: auto trigger (ADATE bit in ADCSRA, ADTS bits in ADCSRB)
+// ATmega32U4 retains the original single-conversion path.
 
 namespace absim
 {
 
 void atmega32u4_t::adc_handle_prr0(uint8_t x)
 {
+    if(is_328p())
+    {
+        if(x & 1)
+        {
+            adc_busy = false;
+            adc328p_first = true;
+            data[reg::addr::ADCSRA] &= ~0x40;
+            peripheral_queue.reschedule(UINT64_MAX, PQ_ADC);
+        }
+        return;
+    }
     constexpr uint8_t pradc = reg::bit::PRR0::PRADC;
     if(x & pradc)
         adc_busy = false;
@@ -27,6 +38,31 @@ void atmega32u4_t::adc_st_handle_adcsra(
     if(cpu.data[reg::addr::PRR0] & pradc)
         return;
     auto old = cpu.data[reg::addr::ADCSRA];
+    if(cpu.is_328p())
+    {
+        auto& control = cpu.data[reg::addr::ADCSRA];
+        control = (x & ~0x10) | (old & ~x & 0x10);
+        if(!(control & 0x80))
+        {
+            cpu.adc_busy = false;
+            cpu.adc328p_first = true;
+            control &= ~0x40;
+            cpu.peripheral_queue.reschedule(UINT64_MAX, PQ_ADC);
+        }
+        else
+        {
+            if(!(old & 0x80))
+            {
+                cpu.adc328p_first = true;
+                cpu.adc328p_clock_origin = cpu.cycle_count;
+            }
+            if(cpu.adc_busy) control |= 0x40;
+            else if(control & 0x40) cpu.adc328p_start(false);
+        }
+        cpu.adc328p_poll_trigger();
+        cpu.schedule_interrupt_check();
+        return;
+    }
     if(cpu.adc_busy && (x & 0x80))
         x |= 0x40; // ADSC stays set until conversion completes.
     bool start = !cpu.adc_busy && (x & 0xc0) == 0xc0;
@@ -59,8 +95,123 @@ void atmega32u4_t::adc_schedule()
     }
 }
 
+// Interrupt flag edges, not interrupt enable bits, select the ADC trigger.
+bool atmega32u4_t::adc328p_trigger_level() const
+{
+    switch(data[reg::addr::ADCSRB] & 7)
+    {
+    case 1: return (data[reg::addr::ACSR] & 0x10) != 0;
+    case 2: return (data[reg::addr::EIFR] & 1) != 0;
+    case 3: return (data[reg::addr::TIFR0] & 2) != 0;
+    case 4: return (data[reg::addr::TIFR0] & 1) != 0;
+    case 5: return (data[reg::addr::TIFR1] & 4) != 0;
+    case 6: return (data[reg::addr::TIFR1] & 1) != 0;
+    case 7: return (data[reg::addr::TIFR1] & 0x20) != 0;
+    default: return false;
+    }
+}
+
+void atmega32u4_t::adc328p_poll_trigger()
+{
+    if(!is_328p()) return;
+    bool level = adc328p_trigger_level();
+    if(level && !adc328p_trigger_high && (!sleep328p || sleep328p_mode <= 1) &&
+       (data[reg::addr::ADCSRA] & 0xa0) == 0xa0 &&
+       !(data[reg::addr::PRR0] & 1) && !adc_busy)
+        adc328p_start(true);
+    adc328p_trigger_high = level;
+}
+
+void atmega32u4_t::adc328p_st_adcsrb(atmega32u4_t& c, uint16_t p, uint8_t x)
+{
+    c.data[p] = x & 0x47; // ACME and ADTS
+    c.adc328p_poll_trigger();
+}
+
+void atmega32u4_t::adc328p_st_acsr(atmega32u4_t& c, uint16_t p, uint8_t x)
+{
+    const uint8_t old = c.data[p];
+    // ACO is read-only, ACI is cleared by writing one. Remaining bits
+    // select the source, capture routing and comparator interrupt mode.
+    c.data[p] = (x & 0xcf) | (old & 0x20) | (old & ~x & 0x10);
+    c.adc328p_poll_trigger();
+    c.schedule_interrupt_check();
+}
+
+uint8_t atmega32u4_t::adc328p_ld_result(atmega32u4_t& c, uint16_t p)
+{
+    c.adc328p_locked = p == reg::addr::ADCL;
+    return c.data[p];
+}
+
+void atmega32u4_t::adc328p_ignore_result_write(atmega32u4_t&, uint16_t, uint8_t) {}
+
+void atmega32u4_t::adc328p_st_admux(atmega32u4_t& c, uint16_t p, uint8_t x)
+{
+    c.data[p] = x & 0xef;
+    uint16_t result = c.adc_result;
+    if(x & 0x20) result <<= 6;
+    c.data[reg::addr::ADCL] = uint8_t(result);
+    c.data[reg::addr::ADCH] = uint8_t(result >> 8);
+}
+
+void atmega32u4_t::adc328p_start(bool triggered, bool continuous)
+{
+    if(adc_busy || (sleep328p && sleep328p_mode > 1) || !(data[reg::addr::ADCSRA] & 0x80) ||
+       (data[reg::addr::PRR0] & 1)) return;
+    uint32_t div = std::max(2u, 1u << (data[reg::addr::ADCSRA] & 7));
+    uint64_t start = cycle_count;
+    if(triggered)
+    {
+        adc328p_clock_origin = start;
+        start += 3; // trigger synchronizer
+    }
+    else if(!continuous)
+        start += div - (start - adc328p_clock_origin) % div;
+    adc328p_admux = data[reg::addr::ADMUX];
+    adc328p_sampled = false;
+    adc328p_sample_cycle = start + (adc328p_first ? 27 * div / 2 :
+        triggered ? 2 * div : 3 * div / 2);
+    adc328p_end_cycle = start + (adc328p_first ? 25 * div :
+        triggered ? 27 * div / 2 : 13 * div);
+    adc328p_first = false;
+    adc_busy = true;
+    data[reg::addr::ADCSRA] |= 0x40;
+    peripheral_queue.reschedule(adc328p_sample_cycle, PQ_ADC);
+}
+
+void atmega32u4_t::adc328p_update()
+{
+    if(!adc_busy) return;
+    if(!adc328p_sampled)
+    {
+        adc328p_sample = jumperly_adc ? jumperly_adc(*this,
+            adc328p_admux & 15, adc328p_admux >> 6) : 0;
+        adc328p_sample = std::min<uint16_t>(1023, adc328p_sample);
+        adc328p_sampled = true;
+        peripheral_queue.schedule(adc328p_end_cycle, PQ_ADC);
+        return;
+    }
+    auto& control = data[reg::addr::ADCSRA];
+    if(!adc328p_locked)
+    {
+        adc_result = adc328p_sample;
+        uint16_t result = adc328p_sample;
+        if(data[reg::addr::ADMUX] & 0x20) result <<= 6;
+        data[reg::addr::ADCL] = uint8_t(result);
+        data[reg::addr::ADCH] = uint8_t(result >> 8);
+    }
+    control |= 0x10;
+    adc_busy = false;
+    if((control & 0xa0) == 0xa0 && !(data[reg::addr::ADCSRB] & 7))
+        adc328p_start(false, true);
+    else control &= ~0x40;
+    schedule_interrupt_check();
+}
+
 ARDENS_FORCEINLINE void atmega32u4_t::update_adc()
 {
+    if(is_328p()) { adc328p_update(); return; }
     if(!adc_busy)
         return;
 

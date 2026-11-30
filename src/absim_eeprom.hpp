@@ -67,7 +67,8 @@ void atmega32u4_t::eeprom_handle_st_eecr(
             if(cpu.eeprom_program_cycles != 0)
             {
                 cpu.peripheral_queue.schedule(
-                    cpu.cycle_count + cpu.eeprom_program_cycles, PQ_EEPROM);
+                    cpu.cycle_count + (cpu.eeprom_program_cycles + cpu.clock_divider() - 1) /
+                        cpu.clock_divider(), PQ_EEPROM);
             }
         }
     }
@@ -127,7 +128,8 @@ void atmega32u4_t::update_eeprom()
     {
         eecr |= EEPE;
 
-        if(eeprom_program_cycles <= cycles)
+        uint64_t elapsed = uint64_t(cycles) * clock_divider();
+        if(eeprom_program_cycles <= elapsed)
         {
             eeprom_program_cycles = 0;
             eecr &= ~EEPE;
@@ -141,9 +143,10 @@ void atmega32u4_t::update_eeprom()
         }
         else
         {
-            eeprom_program_cycles -= cycles;
+            eeprom_program_cycles -= uint32_t(elapsed);
             peripheral_queue.schedule(
-                cycle_count + eeprom_program_cycles, PQ_EEPROM);
+                cycle_count + (eeprom_program_cycles + clock_divider() - 1) /
+                    clock_divider(), PQ_EEPROM);
         }
     }
 }

@@ -51,6 +51,20 @@ ARDENS_FORCEINLINE static bool sync_tsm(atmega32u4_t const& cpu)
     return (cpu.data[reg::addr::GTCCR] & reg::bit::GTCCR::TSM) != 0;
 }
 
+ARDENS_FORCEINLINE static bool timer328p_clk_io_running(atmega32u4_t const& cpu)
+{
+    // Idle keeps clkI/O alive; deeper sleep gates Timer0/1.
+    return !cpu.is_328p() || !cpu.sleep328p || cpu.sleep328p_mode == 0;
+}
+
+ARDENS_FORCEINLINE static bool timer328p_timer2_clock_running(atmega32u4_t const& cpu)
+{
+    // Datasheet 9.6: in Power-save and Extended Standby the synchronous
+    // clock may continue for Timer2 alone. TOSC is not wired on these boards.
+    return timer328p_clk_io_running(cpu) ||
+        (cpu.sleep328p_mode == 3 || cpu.sleep328p_mode == 7);
+}
+
 ARDENS_FORCEINLINE static void set_timer_flags(
     atmega32u4_t& cpu, uint32_t tifr_addr, uint8_t flags)
 {
@@ -131,7 +145,12 @@ ARDENS_FORCEINLINE static bool timer0_powered(atmega32u4_t const& cpu)
 template<bool Second = false>
 ARDENS_FORCEINLINE static bool timer0_running(atmega32u4_t const& cpu)
 {
-    return timer0_powered<Second>(cpu) && !sync_tsm(cpu) &&
+    // AS2=1 selects the external 32.768-kHz TOSC1/TOSC2 clock on ATmega328P.
+    // Original UNO/Nano circuit manifests do not expose that oscillator's pads;
+    // deliberately stop instead of inventing a synchronous 16-MHz Timer2 clock.
+    return timer0_powered<Second>(cpu) &&
+        (Second ? timer328p_timer2_clock_running(cpu) : timer328p_clk_io_running(cpu)) &&
+        !sync_tsm(cpu) &&
         (!Second || !(cpu.data[reg::addr::ASSR] & 0x20)) &&
         (Second ? cpu.timer2 : cpu.timer0).divider != 0;
 }
@@ -197,6 +216,20 @@ ARDENS_FORCEINLINE static void apply_compare_latch(bool& latch, unsigned com)
     if(com == 3) latch = true;
 }
 
+ARDENS_FORCEINLINE static void pwm_compare_latch(bool& latch, unsigned com, bool down)
+{
+    // Non-inverting: clear on compare while counting up, set counting down.
+    // Inverting: the inverse. Fast PWM counts up only.
+    if(com == 2) latch = down;
+    if(com == 3) latch = !down;
+}
+
+ARDENS_FORCEINLINE static void pwm_bottom_latch(bool& latch, unsigned com)
+{
+    if(com == 2) latch = true;
+    if(com == 3) latch = false;
+}
+
 template<bool Second = false>
 ARDENS_FORCEINLINE static void timer0_force_oc0b(atmega32u4_t& cpu)
 {
@@ -212,13 +245,14 @@ ARDENS_FORCEINLINE static void timer0_apply_oc0a(atmega32u4_t& cpu)
     if(cpu.is_328p())
     {
         auto& t = Second ? cpu.timer2 : cpu.timer0;
+        unsigned com = (cpu.data[Second ? reg::addr::TCCR2A : reg::addr::TCCR0A] >> 6) & 3;
         if(!t.phase_correct && !t.fast_pwm)
         {
-            unsigned com = cpu.data[Second ? reg::addr::TCCR2A : reg::addr::TCCR0A] >> 6;
-            if(com == 1) t.ocA = !t.ocA;
-            if(com == 2) t.ocA = false;
-            if(com == 3) t.ocA = true;
+            apply_compare_latch(t.ocA, com);
         }
+        // The A pin may toggle with OCRnA as TOP in PWM modes 5 and 7.
+        else if((timer0_wgm<Second>(cpu) == 5 || timer0_wgm<Second>(cpu) == 7) && com == 1)
+            t.ocA = !t.ocA;
         return;
     }
     switch(cpu.data[(Second ? reg::addr::TCCR2A : reg::addr::TCCR0A)] >> 6)
@@ -345,6 +379,11 @@ static void timer0_advance_ticks(atmega32u4_t& cpu, uint64_t ticks)
         {
             timer0_apply_oc0a<Second>(cpu);
             tifr |= reg::bit::TIFR0::OCF0A;
+            if(cpu.is_328p() && (timer.fast_pwm || timer.phase_correct) &&
+               (!timer.fast_pwm || ocrNa != top))
+                pwm_compare_latch(timer.ocA,
+                    (cpu.data[Second ? reg::addr::TCCR2A : reg::addr::TCCR0A] >> 6) & 3,
+                    count_down);
         }
         if(tcnt == ocrNb)
         {
@@ -356,6 +395,24 @@ static void timer0_advance_ticks(atmega32u4_t& cpu, uint64_t ticks)
                 if(com == 2) timer.ocB = false;
                 if(com == 3) timer.ocB = true;
             }
+            else if(cpu.is_328p() && (timer.fast_pwm || timer.phase_correct) &&
+                    (!timer.fast_pwm || ocrNb != top))
+                pwm_compare_latch(timer.ocB,
+                    (cpu.data[Second ? reg::addr::TCCR2A : reg::addr::TCCR0A] >> 4) & 3,
+                    count_down);
+        }
+        if(cpu.is_328p() && timer.fast_pwm && tcnt == 0)
+        {
+            uint8_t com = cpu.data[Second ? reg::addr::TCCR2A : reg::addr::TCCR0A];
+            pwm_bottom_latch(timer.ocA, (com >> 6) & 3);
+            pwm_bottom_latch(timer.ocB, (com >> 4) & 3);
+        }
+        // Fast-PWM OCR=0 is a one-timer-clock pulse, not a continuous HIGH.
+        if(cpu.is_328p() && timer.fast_pwm && tcnt == 1)
+        {
+            uint8_t com = cpu.data[Second ? reg::addr::TCCR2A : reg::addr::TCCR0A];
+            if(ocrNa == 0) pwm_compare_latch(timer.ocA, (com >> 6) & 3, false);
+            if(ocrNb == 0) pwm_compare_latch(timer.ocB, (com >> 4) & 3, false);
         }
     }
 
@@ -441,7 +498,8 @@ ARDENS_FORCEINLINE static bool timer16_powered(
 ARDENS_FORCEINLINE static bool timer16_running(
     atmega32u4_t const& cpu, atmega32u4_t::timer16_t const& timer)
 {
-    return timer16_powered(cpu, timer) && !sync_tsm(cpu) && timer.divider != 0;
+    return timer16_powered(cpu, timer) && timer328p_clk_io_running(cpu) &&
+        !sync_tsm(cpu) && timer.divider != 0;
 }
 
 static void timer16_refresh_config(
@@ -459,8 +517,12 @@ static void timer16_refresh_config(
     timer.ocrNb_buffer = word(cpu, addr + 0xa);
     timer.ocrNc_buffer = word(cpu, addr + 0xc);
     timer.icrN = word(cpu, addr + 0x6);
-    timer.update_ocrN_at_bottom = (wgm_mask & 0x0300) != 0;
-    timer.update_ocrN_at_top = (wgm_mask & 0xccee) != 0;
+    timer.update_ocrN_at_bottom = cpu.is_328p() ?
+        (wgm == 5 || wgm == 6 || wgm == 7 || wgm == 8 || wgm == 9 || wgm == 14 || wgm == 15) :
+        (wgm_mask & 0x0300) != 0;
+    timer.update_ocrN_at_top = cpu.is_328p() ?
+        (wgm == 1 || wgm == 2 || wgm == 3 || wgm == 10 || wgm == 11) :
+        (wgm_mask & 0xccee) != 0;
     timer.fast_pwm = (wgm_mask & 0xc0e0) != 0;
     timer.top_source_icr = (wgm_mask & 0x4500) != 0;
     timer.phase_correct = (wgm_mask & 0x0f0e) != 0;
@@ -683,6 +745,33 @@ static void timer16_advance_ticks(
             if(tcnt == ocrNa) apply(timer.ocA, cpu.data[timer.base_addr] >> 6);
             if(tcnt == ocrNb) apply(timer.ocB, (cpu.data[timer.base_addr] >> 4) & 3);
         }
+        else if(cpu.is_328p() && tcnt == ocrNa &&
+                (cpu.data[timer.base_addr] & 0xc0) == 0x40)
+        {
+            uint32_t wgm = (cpu.data[timer.base_addr] & 3) |
+                ((cpu.data[timer.base_addr + 1] >> 1) & 0xc);
+            if((timer.fast_pwm && (wgm == 14 || wgm == 15)) ||
+               (timer.phase_correct && (wgm == 9 || wgm == 11)))
+                timer.ocA = !timer.ocA;
+        }
+        if(cpu.is_328p() && (timer.fast_pwm || timer.phase_correct))
+        {
+            uint8_t com = cpu.data[timer.base_addr];
+            if(tcnt == ocrNa && (!timer.fast_pwm || ocrNa != top))
+                pwm_compare_latch(timer.ocA, (com >> 6) & 3, count_down);
+            if(tcnt == ocrNb && (!timer.fast_pwm || ocrNb != top))
+                pwm_compare_latch(timer.ocB, (com >> 4) & 3, count_down);
+            if(timer.fast_pwm && tcnt == 0)
+            {
+                pwm_bottom_latch(timer.ocA, (com >> 6) & 3);
+                pwm_bottom_latch(timer.ocB, (com >> 4) & 3);
+            }
+            if(timer.fast_pwm && tcnt == 1)
+            {
+                if(ocrNa == 0) pwm_compare_latch(timer.ocA, (com >> 6) & 3, false);
+                if(ocrNb == 0) pwm_compare_latch(timer.ocB, (com >> 4) & 3, false);
+            }
+        }
         if(tcnt == ocrNa) compare_flags |= reg::bit::TIFR1::OCF1A;
         if(tcnt == ocrNb) compare_flags |= reg::bit::TIFR1::OCF1B;
         if(!cpu.is_328p() && tcnt == ocrNc) compare_flags |= reg::bit::TIFR1::OCF1C;
@@ -690,6 +779,17 @@ static void timer16_advance_ticks(
             timer.delayed_tifr_flags |= compare_flags | reg::bit::TIFR1::TOV1;
         else
             tifr |= compare_flags;
+        // ATmega328P OCR1A/B update at BOTTOM in Fast PWM and phase/frequency correct
+        // modes, not on CPU register writes. Preserve the upstream 32U4 timing.
+        if(cpu.is_328p() && timer.update_ocrN_at_bottom && tcnt == 0)
+        {
+            timer.ocrNa = ocrNa = timer.ocrNa_buffer;
+            timer.ocrNb = ocrNb = timer.ocrNb_buffer;
+            process_wgm16((cpu.data[timer.base_addr] & 3) |
+                ((cpu.data[timer.base_addr + 1] >> 1) & 0xc),
+                timer.top, timer.tov, ocrNa, timer.icrN);
+            top = timer.top;
+        }
     }
 
     timer.tcnt = tcnt & 0xffff;
@@ -830,9 +930,98 @@ static void sync_advance_to(atmega32u4_t& cpu, uint64_t target_cycle)
         if(timer0_running<true>(cpu))
             timer0_advance_ticks<true>(cpu, ticks_from_sync_cycles(cpu.timer2_prescaler_cycle, cycles, cpu.timer2.divider));
         if(sync_tsm(cpu)) cpu.timer2_prescaler_cycle = 0;
-        else cpu.timer2_prescaler_cycle = uint32_t((cpu.timer2_prescaler_cycle + cycles) % SYNC_PRESCALER_PERIOD);
+        else if(timer328p_timer2_clock_running(cpu) && !(cpu.data[reg::addr::ASSR] & 0x20))
+            cpu.timer2_prescaler_cycle = uint32_t((cpu.timer2_prescaler_cycle + cycles) % SYNC_PRESCALER_PERIOD);
     }
     cpu.timer_sync.prev_update_cycle = target_cycle;
+}
+
+void atmega32u4_t::timer_external_clock_edge(unsigned timer_number, bool rising)
+{
+    if(!is_328p() || !timer328p_clk_io_running(*this) || sync_tsm(*this)) return;
+    // CSn=6 samples the falling Tn edge, CSn=7 the rising edge.
+    // The host provides those synchronized digital edge transitions at its MCU boundary.
+    uint8_t cs = 0;
+    if(timer_number == 0)
+        cs = data[reg::addr::TCCR0B] & 7;
+    else if(timer_number == 1)
+        cs = data[reg::addr::TCCR1B] & 7;
+    else return;
+    if(cs != (rising ? 7 : 6)) return;
+    if((data[reg::addr::PRR0] & (timer_number == 0 ? 0x20 : 0x08)) != 0) return;
+    sync_advance_to(*this, cycle_count);
+    if(timer_number == 0) timer0_advance_ticks(*this, 1);
+    else timer16_advance_ticks(*this, timer1, 1);
+    sync_reschedule(*this);
+}
+
+static void timer1_latch_capture(atmega32u4_t& cpu)
+{
+    if(cpu.data[reg::addr::PRR0] & reg::bit::PRR0::PRTIM1) return;
+    uint32_t wgm = (cpu.data[reg::addr::TCCR1A] & 3) |
+        ((cpu.data[reg::addr::TCCR1B] >> 1) & 12);
+    // ICR1 is TOP in these modes, so the input capture unit is disabled.
+    if(wgm == 8 || wgm == 10 || wgm == 12 || wgm == 14) return;
+    cpu.update_sync_timers();
+    set_word(cpu, reg::addr::ICR1L, cpu.timer1.tcnt);
+    cpu.timer1.icrN = cpu.timer1.tcnt;
+    set_timer_flags(cpu, reg::addr::TIFR1, 0x20);
+}
+
+void atmega32u4_t::timer1_capture_sample(bool level, bool from_comparator)
+{
+    if(!is_328p()) return;
+    auto& t = timer1;
+    if(from_comparator) t.capture_comparator_level = level;
+    else t.capture_pin_level = level;
+    bool const use_comparator = (data[reg::addr::ACSR] & 0x04) != 0; // ACIC
+    bool const sample = use_comparator ? t.capture_comparator_level : t.capture_pin_level;
+    if(!timer328p_clk_io_running(*this))
+    {
+        t.capture_last_level = sample;
+        t.capture_initialized = true;
+        t.capture_pending = false;
+        return;
+    }
+    if(!t.capture_initialized)
+    {
+        t.capture_last_level = sample;
+        t.capture_initialized = true;
+        return;
+    }
+    // Cancel a pending noise-filtered edge before committing if the level changed.
+    if(sample != t.capture_last_level) t.capture_pending = false;
+    else if(t.capture_pending && cycle_count >= t.capture_pending_cycle + 4)
+    {
+        if(sample == t.capture_pending_level) timer1_latch_capture(*this);
+        t.capture_pending = false;
+    }
+    if(sample == t.capture_last_level) return;
+    bool const rising = sample;
+    t.capture_last_level = sample;
+    bool const wanted_rising = (data[reg::addr::TCCR1B] & 0x40) != 0; // ICES1
+    t.capture_pending = false;
+    if(rising != wanted_rising || (data[reg::addr::PRR0] & 0x08)) return;
+    if(!(data[reg::addr::TCCR1B] & 0x80)) timer1_latch_capture(*this);
+    else
+    {
+        t.capture_pending_level = sample;
+        t.capture_pending_cycle = cycle_count;
+        t.capture_pending = true;
+    }
+}
+
+void atmega32u4_t::timer1_capture_edge(bool high)
+{
+    // An ACO transition is an edge (not a first-level sample); seed its
+    // opposite prior level when the comparator is the selected source.
+    if(is_328p() && (data[reg::addr::ACSR] & 0x04) &&
+       !timer1.capture_initialized)
+    {
+        timer1.capture_initialized = true;
+        timer1.capture_last_level = !high;
+    }
+    timer1_capture_sample(high, true);
 }
 
 void atmega32u4_t::update_sync_timers()
@@ -1018,6 +1207,10 @@ static uint8_t timer16_handle_ld_reg16(
     atmega32u4_t& cpu, atmega32u4_t::timer16_t& timer, uint16_t ptr)
 {
     cpu.update_sync_timers();
+    // On the 328P OCR1A/B have ordinary readback. Only TCNT1 and ICR1 latch
+    // the shared TEMP byte on a low-byte read (datasheet section 15.3).
+    if(cpu.is_328p() && ptr >= timer.base_addr + 0x8)
+        return cpu.data[ptr];
     if(ptr >= timer.base_addr + 0x4 &&
         ptr <= timer.base_addr + 0xd &&
         (ptr & 1) == 0)

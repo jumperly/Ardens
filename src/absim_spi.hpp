@@ -38,6 +38,12 @@ void atmega32u4_t::spi_handle_st_spcr_or_spsr(
     constexpr uint8_t MSTR = reg::bit::SPCR::MSTR;
     if(!(spcr & MSTR))
         cpu.spi_busy = false;
+    if(cpu.is_328p() && (cpu.data[reg::addr::PRR0] & 4))
+        cpu.spi_busy = false;
+    if(cpu.is_328p() && (!(spcr & SPE) || (spcr & MSTR) ||
+        (cpu.data[reg::addr::PRR0] & 4)))
+        cpu.spi_slave_busy = false;
+    if(cpu.is_328p()) cpu.schedule_interrupt_check();
 }
 
 static uint8_t reverse_bits(uint8_t byte)
@@ -106,13 +112,37 @@ void atmega32u4_t::spi_handle_st_spdr(
     constexpr uint8_t DORD = reg::bit::SPCR::DORD;
 
     constexpr uint8_t SPE = reg::bit::SPCR::SPE;
-    if(!(spcr & SPE))
+    if(!(spcr & SPE) || (cpu.is_328p() && (cpu.data[reg::addr::PRR0] & 4)))
         return;
 
-    // Arduboy ain't no slave
     constexpr uint8_t MSTR = reg::bit::SPCR::MSTR;
+    if(cpu.is_328p() && !(spcr & MSTR))
+    {
+        if(cpu.spi_slave_busy)
+            spsr |= WCOL;
+        else
+            cpu.spi_slave_tx = x;
+        return;
+    }
     if(!(spcr & MSTR) || cpu.spi_clock_cycles < 2)
         return;
+
+    if(cpu.is_328p())
+    {
+        if(cpu.spi_busy)
+        {
+            spsr |= WCOL;
+            return;
+        }
+        cpu.spi_data_byte = spcr & DORD ? reverse_bits(x) : x;
+        cpu.spi_fast_transfer = false;
+        cpu.spi_transmit_zero_cycle = cpu.cycle_count + cpu.spi_clock_cycles * 8;
+        cpu.spi_done_cycle = cpu.spi_transmit_zero_cycle;
+        cpu.spi_data_latched = false;
+        cpu.spi_busy = true;
+        cpu.peripheral_queue.schedule(cpu.spi_done_cycle, PQ_SPI);
+        return;
+    }
 
     bool const boundary = cpu.spi_transmit_zero_cycle == cpu.cycle_count;
     if(cpu.spi_busy || (boundary && cpu.spi_fast_transfer))
@@ -177,6 +207,7 @@ ARDENS_FORCEINLINE void atmega32u4_t::update_spi()
         if(!spi_data_latched && cycle_count >= receive_cycle)
         {
             data[reg::addr::SPDR] = spi_datain_byte;
+            if(is_328p()) spi_slave_tx = spi_datain_byte;
             spi_data_latched = true;
         }
         if(cycle_count >= spi_transmit_zero_cycle)

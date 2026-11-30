@@ -428,6 +428,8 @@ struct atmega32u4_t
     bool (*jumperly_gate)(atmega32u4_t&, pqueue_type) = nullptr;
     void (*jumperly_reset)(atmega32u4_t&) = nullptr;
     bool jumperly_blocked = false;
+    bool jumperly_twi_host_detached = false;
+    uint32_t jumperly_twi_epoch = 0;
     void* jumperly_owner = nullptr;
     uint64_t jumperly_instructions = 0;
 
@@ -515,6 +517,21 @@ struct atmega32u4_t
     bool active;
     uint8_t wakeup_cycles; // for tracking interrupt wakeup delay
     bool just_interrupted;
+    bool sleep328p = false;
+    uint8_t sleep328p_mode = 0;
+    uint64_t sleep328p_start_cycle = 0;
+    std::array<uint64_t,3> sleep328p_paused{};
+    uint64_t clkpr_unlock_until = 0;
+    uint64_t watchdog_unlock_until = 0;
+    uint32_t clock_divider() const {
+        return is_328p() ? 1u << std::min<unsigned>(data[reg::addr::CLKPR] & 15, 8) : 1u;
+    }
+    void enter_sleep328p();
+    void leave_sleep328p();
+    bool sleep328p_wake_allowed(uint8_t vector) const;
+    static void st_handle_clkpr(atmega32u4_t&, uint16_t, uint8_t);
+    static uint8_t ld_handle_clkpr(atmega32u4_t&, uint16_t);
+    static uint8_t ld_handle_wdtcsr(atmega32u4_t&, uint16_t);
 
     ARDENS_FORCEINLINE uint16_t sp()
     {
@@ -727,6 +744,12 @@ struct atmega32u4_t
     timer8_t timer0;
     timer8_t timer2{};
     uint32_t timer2_prescaler_cycle = 0;
+    // On the 328P T0=PD4 (Arduino D4), T1=PD5 (D5), ICP1=PB0 (D8).
+    // Called after the host has sampled the physical pins for this MCU cycle.
+    void timer_external_clock_edge(unsigned timer_number, bool rising);
+    void timer1_capture_sample(bool level, bool from_comparator = false);
+    // Comparator calls this on every ACO change; ACIC source selection is checked here.
+    void timer1_capture_edge(bool high);
     static void timer2_handle_st_regs(atmega32u4_t&, uint16_t, uint8_t);
     static void timer2_handle_st_tcnt(atmega32u4_t&, uint16_t, uint8_t);
     static void timer2_handle_st_tifr(atmega32u4_t&, uint16_t, uint8_t);
@@ -768,6 +791,10 @@ struct atmega32u4_t
         bool top_source_icr;
         bool compare_block_next_tick;
         bool ocA = false, ocB = false;
+        bool capture_pin_level = false, capture_comparator_level = false;
+        bool capture_last_level = false, capture_initialized = false;
+        bool capture_pending = false, capture_pending_level = false;
+        uint64_t capture_pending_cycle = 0;
         template<class A> void serialize(A& a)
         {
             a(next_update_cycle);
@@ -869,6 +896,10 @@ struct atmega32u4_t
     bool spi_wcol_read; // pending WCOL acknowledgment
     bool spi_fast_transfer; // F_CPU/2 timing captured when the transfer starts
     bool spi_data_latched;
+    // ATmega328P slave shift register and separate receive buffer (SPDR).
+    bool spi_slave_busy;
+    uint8_t spi_slave_tx;
+    uint8_t spi_slave_rx;
     uint8_t spi_data_byte;
     uint8_t spi_datain_byte;
     uint64_t spi_done_cycle;
@@ -929,6 +960,7 @@ struct atmega32u4_t
     static uint8_t twi_handle_ld_pind(atmega32u4_t& cpu, uint16_t ptr);
     bool twi_slave_claims_address(uint8_t address, bool general_call) const;
     bool twi_slave_can_address(uint8_t address, bool general_call) const;
+    bool twi_slave_ready() const;
     bool twi_slave_address(uint8_t address, bool read, bool general_call);
     bool twi_slave_write(uint8_t data);
     uint8_t twi_slave_read(bool master_ack);
@@ -957,6 +989,26 @@ struct atmega32u4_t
     uint32_t adc_seed;
     bool adc_busy;
     bool adc_nondeterminism;
+
+    // ATmega328P ADC: separate sample-and-hold and conversion-complete events.
+    bool adc328p_first = true;
+    bool adc328p_sampled = false;
+    bool adc328p_locked = false;
+    bool adc328p_trigger_high = false;
+    uint64_t adc328p_clock_origin = 0;
+    uint64_t adc328p_sample_cycle = 0;
+    uint64_t adc328p_end_cycle = 0;
+    uint8_t adc328p_admux = 0;
+    uint16_t adc328p_sample = 0;
+    void adc328p_start(bool triggered, bool continuous = false);
+    void adc328p_update();
+    void adc328p_poll_trigger();
+    bool adc328p_trigger_level() const;
+    static void adc328p_st_adcsrb(atmega32u4_t&, uint16_t, uint8_t);
+    static uint8_t adc328p_ld_result(atmega32u4_t&, uint16_t);
+    static void adc328p_st_admux(atmega32u4_t&, uint16_t, uint8_t);
+    static void adc328p_ignore_result_write(atmega32u4_t&, uint16_t, uint8_t);
+    static void adc328p_st_acsr(atmega32u4_t&, uint16_t, uint8_t);
     void update_adc();
     void adc_schedule();
     void adc_handle_prr0(uint8_t x);

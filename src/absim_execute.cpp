@@ -194,8 +194,9 @@ uint32_t instr_wdr(atmega32u4_t& cpu, avr_instr_t i)
     (void)i;
     cpu.watchdog_divider_cycle = 0;
     cpu.watchdog_prev_cycle = cpu.cycle_count;
-    cpu.watchdog_next_cycle = cpu.cycle_count + cpu.watchdog_divider;
-    cpu.peripheral_queue.schedule(cpu.watchdog_next_cycle, PQ_WATCHDOG);
+    cpu.watchdog_next_cycle = cpu.cycle_count +
+        (cpu.watchdog_divider + cpu.clock_divider() - 1) / cpu.clock_divider();
+    cpu.peripheral_queue.reschedule(cpu.watchdog_next_cycle, PQ_WATCHDOG);
     cpu.pc += 1;
     return 1;
 }
@@ -1262,7 +1263,10 @@ uint32_t instr_ror(atmega32u4_t& cpu, avr_instr_t i)
 uint32_t instr_sleep(atmega32u4_t& cpu, avr_instr_t i)
 {
     if(cpu.data[reg::addr::SMCR] & 0x1)
-        cpu.active = false;
+    {
+        if(cpu.is_328p()) cpu.enter_sleep328p();
+        else cpu.active = false;
+    }
     cpu.pc += 1;
     return 1;
 }
