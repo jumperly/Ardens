@@ -88,6 +88,17 @@ struct Avr {
         reset_ports();
     }
     unsigned uart_port() const { return cpu.is_328p() ? 0 : 1; }
+    uint32_t board_led_level(unsigned led) const {
+        // Stock Leonardo Rev3d LEDs are powered from 5V through resistors:
+        // RX is sunk at PB0/SS and TX at PD5. Arduino AVR core 1.8.6
+        // TX_RX_LED_INIT enables DDRB0/DDRD5; RXLED1/TXLED1 pull PORT low.
+        // Input (including reset), high output and the 328P have no sink.
+        if(cpu.is_328p()) return 0;
+        const uint8_t ddr = led == 0 ? addr::DDRB : addr::DDRD;
+        const uint8_t mask = led == 0 ? uint8_t(1) : uint8_t(1u << 5);
+        if(led > 1) return 0;
+        return (cpu.data[ddr] & mask) && !(cpu.data[ddr + 1] & mask) ? 1u : 0u;
+    }
     unsigned pin_count() const { return cpu.is_328p() ? std::size(pins328p) : std::size(pins); }
     Pin pin(unsigned gpio) const {
         if(gpio >= pin_count()) return {};
@@ -841,6 +852,7 @@ void avr_reset(Avr* a, uint32_t power_on) {
 double avr_cycles(Avr* a) { return double(a->oscillator_cycles); }
 double avr_instructions(Avr* a) { return double(a->cpu.jumperly_instructions); }
 uint32_t avr_gpio_state(Avr* a, uint32_t gpio) { return a->drive(gpio); }
+uint32_t avr_board_led_level(Avr* a, uint32_t led) { return a->board_led_level(led); }
 double avr_pwm_freq(Avr* a, uint32_t gpio) { return a->pwm(gpio).frequency; }
 double avr_pwm_duty(Avr* a, uint32_t gpio) { return a->pwm(gpio).duty; }
 void avr_gpio_input(Avr* a, uint32_t gpio, uint32_t level) {

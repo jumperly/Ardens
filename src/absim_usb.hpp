@@ -1003,6 +1003,16 @@ void atmega32u4_t::update_usb()
         usb.frame_number = uint16_t((usb.frame_number + 1) & 0x07ff);
         data[reg::addr::UDFNUML] = uint8_t(usb.frame_number);
         data[reg::addr::UDFNUMH] = uint8_t((usb.frame_number >> 8) & 0x07);
+        // The USB frame tick also latches SOFI. Arduino AVR core 1.8.6's
+        // USB_GEN_vect uses SOFI to age RX/TX LED pulses and release the
+        // active-low PORTB0/PORTD5 outputs after their 100 ms hold time.
+        // Without the flag the firmware leaves both LEDs lit after DDR init.
+        if(usb_clock_active(*this))
+        {
+            data[reg::addr::UDINT] |= reg::bit::UDINT::SOFI;
+            if(data[reg::addr::UDIEN] & reg::bit::UDIEN::SOFE)
+                schedule_interrupt_check();
+        }
         usb.next_sof_cycle += USB_FRAME_CYCLES;
     }
 
