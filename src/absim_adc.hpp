@@ -13,7 +13,8 @@ void atmega32u4_t::adc_handle_prr0(uint8_t x)
     else
     {
         uint8_t adcsra = data[reg::addr::ADCSRA];
-        adc_busy = (adcsra & (reg::bit::ADCSRA::ADEN | reg::bit::ADCSRA::ADSC)) != 0;
+        adc_busy = (adcsra & 0xc0) == 0xc0;
+        adc_prev_cycle = cycle_count;
     }
     adc_schedule();
 }
@@ -25,9 +26,21 @@ void atmega32u4_t::adc_st_handle_adcsra(
     constexpr uint8_t pradc = reg::bit::PRR0::PRADC;
     if(cpu.data[reg::addr::PRR0] & pradc)
         return;
-    if(x & (reg::bit::ADCSRA::ADEN | reg::bit::ADCSRA::ADSC))
+    auto old = cpu.data[reg::addr::ADCSRA];
+    if(cpu.adc_busy && (x & 0x80))
+        x |= 0x40; // ADSC stays set until conversion completes.
+    bool start = !cpu.adc_busy && (x & 0xc0) == 0xc0;
+    if(start) {
         cpu.adc_busy = true;
-    cpu.data[reg::addr::ADCSRA] = x;
+        cpu.adc_prev_cycle = cpu.cycle_count;
+        cpu.adc_cycle = cpu.adc_prescaler_cycle = 0;
+    }
+    if(!(x & 0x80)) {
+        cpu.adc_busy = false;
+        x &= ~0x40;
+    }
+    cpu.data[reg::addr::ADCSRA] = (x & ~0x10) | (old & ~x & 0x10);
+    cpu.schedule_interrupt_check();
     cpu.adc_schedule();
 }
 
@@ -40,10 +53,7 @@ void atmega32u4_t::adc_schedule()
         uint32_t prescaler = 1 << adps;
         if(prescaler <= 1)
             prescaler = 2;
-        uint32_t cycles = 0;
-        cycles += prescaler * (13 - adc_cycle);
-        if(adc_prescaler_cycle < prescaler)
-            cycles += prescaler - adc_prescaler_cycle;
+        uint32_t cycles = prescaler * (13 - adc_cycle) - adc_prescaler_cycle;
         if(cycles == 0) cycles = 1;
         peripheral_queue.schedule(cycle_count + cycles, PQ_ADC);
     }
@@ -122,6 +132,10 @@ ARDENS_FORCEINLINE void atmega32u4_t::update_adc()
         }
         adc_seed = x;
 
+        if(jumperly_adc)
+            adc_result = jumperly_adc(*this, mux, admux >> 6);
+        adcsra |= 0x10; // ADIF
+        schedule_interrupt_check();
         adc_busy = false;
         break;
 	}

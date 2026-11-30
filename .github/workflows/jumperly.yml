@@ -1,0 +1,20 @@
+name: Jumperly AVR WASM
+on:
+  push:
+    branches: [jumperly, patch/host-abi]
+  pull_request:
+    branches: [jumperly]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  wasm:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Build standalone WASM
+        run: docker run --rm -v "$PWD:/src" -w /src "$(cat jumperly/emsdk-image.txt)" sh jumperly/build-wasm.sh
+      - run: node --test jumperly/smoke.test.mjs

@@ -1,1 +1,2 @@
 /cmake/llvm-16-smallvector-cstdint.patch text eol=lf
+/jumperly/*.sh text eol=lf

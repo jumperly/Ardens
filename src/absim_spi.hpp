@@ -193,6 +193,8 @@ ARDENS_FORCEINLINE void atmega32u4_t::update_spi()
             peripheral_queue.schedule(
                 spi_data_latched ? spi_transmit_zero_cycle : receive_cycle, PQ_SPI);
     }
+    if(data[reg::addr::SPCR] & data[reg::addr::SPSR] & 0x80)
+        schedule_interrupt_check();
     if(spi_flag_cycle != UINT64_MAX)
         peripheral_queue.schedule(spi_flag_cycle, PQ_SPI);
 }

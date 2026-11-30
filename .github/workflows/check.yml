@@ -3,7 +3,9 @@ name: 'Checks'
 
 on:
   push:
+    branches-ignore: [jumperly, "patch/host-abi"]
   pull_request:
+    branches-ignore: [jumperly]
   workflow_dispatch:
 
 concurrency:

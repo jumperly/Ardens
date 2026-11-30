@@ -476,7 +476,11 @@ static void usb_drain_cdc_in(atmega32u4_t& cpu)
     if(!usb_device_attached(cpu) || !host.control_line_state_set)
         return;
 
+#ifdef ARDENS_JUMPERLY
+    for(uint8_t i = 3; i < 4; ++i)
+#else
     for(uint8_t i = 1; i < 7; ++i)
+#endif
     {
         auto& ep = cpu.usb.endpoints[i];
         if(!usb_ep_configured(ep) ||
@@ -729,7 +733,7 @@ static void usb_write_uedatx(atmega32u4_t& cpu, uint8_t x)
         ep.uesta0x |= reg::bit::UESTA0X::OVERFI;
     }
 
-    if(usb_bus_connected(cpu) &&
+    if(!cpu.jumperly_owner && usb_bus_connected(cpu) &&
         !control_active &&
         !host_cdc_in &&
         x != 0)

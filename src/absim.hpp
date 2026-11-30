@@ -391,6 +391,15 @@ struct atmega32u4_t
 
     std::array<uint8_t, DATA_SIZE_BYTES> data;
 
+    // Jumperly host transaction hooks.
+    uint32_t (*jumperly_i2c)(atmega32u4_t&, uint32_t, uint32_t) = nullptr;
+    uint16_t (*jumperly_adc)(atmega32u4_t&, uint32_t, uint32_t) = nullptr;
+    bool (*jumperly_gate)(atmega32u4_t&, pqueue_type) = nullptr;
+    void (*jumperly_reset)(atmega32u4_t&) = nullptr;
+    bool jumperly_blocked = false;
+    void* jumperly_owner = nullptr;
+    uint64_t jumperly_instructions = 0;
+
     inline uint8_t& gpr(uint8_t n)
     {
         assert(n < 32);
@@ -1121,9 +1130,10 @@ struct atmega32u4_t
     }
 
     void reset();
-    void soft_reset(); // for WDT
+    void soft_reset(bool power_on = false); // external reset or WDT unless power-on
 
     // execute at least one cycle (return how many cycles were executed)
+    bool advance_peripherals();
     uint32_t advance_cycle();
 
     // update delayed peripheral states

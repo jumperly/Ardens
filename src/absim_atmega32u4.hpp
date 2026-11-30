@@ -7,7 +7,9 @@
 #include "absim_spi.hpp"
 #include "absim_twi.hpp"
 #include "absim_eeprom.hpp"
+#ifndef ARDENS_JUMPERLY
 #include "absim_w25q128.hpp"
+#endif
 #include "absim_sound.hpp"
 #include "absim_usb.hpp"
 
@@ -135,6 +137,7 @@ void atmega32u4_t::update_watchdog()
         {
             // system reset
             soft_reset();
+            data[reg::addr::MCUSR] |= reg::bit::MCUSR::WDRF;
             return;
         }
     }
@@ -363,6 +366,21 @@ ARDENS_FORCEINLINE void atmega32u4_t::check_all_interrupts()
     // handle interrupts here
     uint8_t i;
 
+    auto& eifr = data[reg::addr::EIFR];
+    // Low-level sources are live requests, not latched edge flags.
+    i = eifr;
+    for(unsigned n = 0; n < 4; ++n)
+        if(!(data[reg::addr::EICRA] & (3u << (2*n))) &&
+           !(data[reg::addr::PIND] & (1u << n))) i |= uint8_t(1u << n);
+    if(!(data[reg::addr::EICRB] & 0x30) &&
+       !(data[reg::addr::PINE] & 0x40)) i |= 0x40;
+    i &= data[reg::addr::EIMSK];
+    for(unsigned n = 0; n < 4; ++n)
+        if(check_interrupt(uint8_t(2 + 2*n), i & (1u << n), eifr)) return;
+    if(check_interrupt(0x0e, i & 0x40, eifr)) return;
+    auto& pcifr = data[reg::addr::PCIFR];
+    if(check_interrupt(0x12, pcifr & data[reg::addr::PCICR] & 1, pcifr)) return;
+
     // usb general
     i = (udint & udien) | (usbint & usbc);
     if(i)
@@ -393,6 +411,27 @@ ARDENS_FORCEINLINE void atmega32u4_t::check_all_interrupts()
         if(check_interrupt(0x2a, i & reg::bit::TIFR0::OCF0A, tifr0)) return; // TIMER0 COMPA
         if(check_interrupt(0x2c, i & reg::bit::TIFR0::OCF0B, tifr0)) return; // TIMER0 COMPB
         if(check_interrupt(0x2e, i & reg::bit::TIFR0::TOV0, tifr0)) return; // TIMER0 OVF
+    }
+
+    if(check_interrupt(0x30, data[reg::addr::SPCR] & data[reg::addr::SPSR] & 0x80,
+        data[reg::addr::SPSR])) return;
+
+    // USART1 status and interrupt enables share bit positions.
+    i = data[reg::addr::UCSR1A] & data[reg::addr::UCSR1B];
+    {
+        uint8_t dummy = i;
+        if(check_interrupt(0x32, i & 0x80, dummy)) return;
+        if(check_interrupt(0x34, i & 0x20, dummy)) return;
+        if(check_interrupt(0x36, i & 0x40, data[reg::addr::UCSR1A])) return;
+    }
+
+    auto& adcsra = data[reg::addr::ADCSRA];
+    if((adcsra & 0x18) == 0x18)
+        if(check_interrupt(0x3a, 0x10, adcsra)) return;
+    if((data[reg::addr::EECR] & 0x0a) == 0x08)
+    {
+        uint8_t dummy = 1;
+        if(check_interrupt(0x3c, 1, dummy)) return;
     }
 
     i = tifr3 & timsk3;
@@ -441,20 +480,18 @@ size_t atmega32u4_t::addr_to_disassembled_index(uint16_t addr)
     return (size_t)index;
 }
 
-ARDENS_FORCEINLINE uint32_t atmega32u4_t::advance_cycle()
+bool atmega32u4_t::advance_peripherals()
 {
-    uint32_t cycles = 1;
-    just_interrupted = false;
-    auto& sreg = data[reg::addr::SREG];
-
-    constexpr uint64_t MAX_MERGED_CYCLES = 1024;
-
-    // peripheral updates
+    // Keep an unserved peripheral event in the queue until its host result is available.
     for(;;)
     {
+        if(jumperly_blocked)
+            return false;
         auto qi = peripheral_queue.next();
         if(qi.cycle > cycle_count)
             break;
+        if(jumperly_gate && !jumperly_gate(*this, qi.type))
+            return false;
         peripheral_queue.pop();
         switch(qi.type)
         {
@@ -474,6 +511,17 @@ ARDENS_FORCEINLINE uint32_t atmega32u4_t::advance_cycle()
         default: break;
         }
     }
+    return true;
+}
+
+ARDENS_FORCEINLINE uint32_t atmega32u4_t::advance_cycle()
+{
+    uint32_t cycles = 1;
+    just_interrupted = false;
+    auto& sreg = data[reg::addr::SREG];
+    constexpr uint64_t MAX_MERGED_CYCLES = 1024;
+    if(!advance_peripherals())
+        return 0;
 
     if(active)
     {
@@ -501,6 +549,7 @@ ARDENS_FORCEINLINE uint32_t atmega32u4_t::advance_cycle()
             }
             auto const& i = decoded_prog[pc];
             prev_sreg = sreg;
+            ++jumperly_instructions;
             cycles = INSTR_MAP[i.func](*this, i);
             assert(cycles <= MAX_INSTR_CYCLES);
             cycle_count += cycles;
@@ -561,7 +610,7 @@ ARDENS_FORCEINLINE uint32_t atmega32u4_t::advance_cycle()
         // boost executed cycles to speed up timer code
         uint64_t t = std::max(cycle_count + 1, peripheral_queue.next_cycle());
         t -= cycle_count;
-        t = std::min<uint64_t>(t, MAX_MERGED_CYCLES);
+        t = std::min<uint64_t>(t, no_merged ? 1 : MAX_MERGED_CYCLES);
         cycles = (uint32_t)t;
         cycle_count += cycles;
     }
