@@ -37,6 +37,9 @@ static char const* get_instr_name(avr_instr_t const& i)
         case INSTR_IN      : return "in";
         case INSTR_LDI     : return "ldi";
         case INSTR_LPM     : return "lpm";
+        case INSTR_ELPM    : return "elpm";
+        case INSTR_EIJMP   : return "eijmp";
+        case INSTR_EICALL  : return "eicall";
         case INSTR_BRBS    : return "brbs";
         case INSTR_BRBC    : return "brbc";
         case INSTR_LDS     : return "lds";
@@ -308,6 +311,7 @@ void disassemble_instr(avr_instr_t const& i, disassembled_instr_t& d)
     }
 
     case INSTR_LPM:
+    case INSTR_ELPM:
         if(i.word < 2)
         {
             auto reg_type = disassembled_instr_arg_t::type::PTR_REG;

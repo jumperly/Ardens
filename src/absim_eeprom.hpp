@@ -28,9 +28,9 @@ void atmega32u4_t::eeprom_handle_st_eecr(
     uint16_t eearl = cpu.data[reg::addr::EEARL];
     uint16_t eearh = cpu.data[reg::addr::EEARH];
     uint16_t addr = (eearl | (eearh << 8));
-    if(addr >= 0x400)
+    if(addr >= cpu.eeprom_size())
         cpu.autobreak(AB_OOB_EEPROM);
-    addr &= 0x3ff;
+    addr &= uint16_t(cpu.eeprom_size() - 1);
 
     if(cpu.eeprom_program_cycles == 0 && (x & EEPE))
     {
@@ -133,7 +133,7 @@ void atmega32u4_t::update_eeprom()
         {
             eeprom_program_cycles = 0;
             eecr &= ~EEPE;
-            eeprom_write_addr &= 1023;
+            eeprom_write_addr &= uint32_t(eeprom_size() - 1);
             eeprom[eeprom_write_addr] = eeprom_write_data;
             eeprom_busy = false;
             eeprom_modified = true;

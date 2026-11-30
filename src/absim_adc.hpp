@@ -7,7 +7,7 @@ namespace absim
 
 void atmega32u4_t::adc_handle_prr0(uint8_t x)
 {
-    if(is_328p() || jumperly_adc)
+    if(!is_32u4() || jumperly_adc)
     {
         if(x & 1)
         {
@@ -38,7 +38,7 @@ void atmega32u4_t::adc_st_handle_adcsra(
     if(cpu.data[reg::addr::PRR0] & pradc)
         return;
     auto old = cpu.data[reg::addr::ADCSRA];
-    if(cpu.is_328p() || cpu.jumperly_adc)
+    if(!cpu.is_32u4() || cpu.jumperly_adc)
     {
         auto& control = cpu.data[reg::addr::ADCSRA];
         control = (x & ~0x10) | (old & ~x & 0x10);
@@ -98,7 +98,7 @@ void atmega32u4_t::adc_schedule()
 // Interrupt flag edges, not interrupt enable bits, select the ADC trigger.
 bool atmega32u4_t::adc328p_trigger_level() const
 {
-    switch(data[reg::addr::ADCSRB] & (is_328p() ? 7 : 15))
+    switch(data[reg::addr::ADCSRB] & (is_32u4() ? 15 : 7))
     {
     case 1: return (data[reg::addr::ACSR] & 0x10) != 0;
     case 2: return (data[reg::addr::EIFR] & 1) != 0;
@@ -117,7 +117,7 @@ bool atmega32u4_t::adc328p_trigger_level() const
 
 void atmega32u4_t::adc328p_poll_trigger()
 {
-    if(!is_328p() && !jumperly_adc) return;
+    if(is_32u4() && !jumperly_adc) return;
     bool level = adc328p_trigger_level();
     if(level && !adc328p_trigger_high && (!sleep328p || sleep328p_mode <= 1) &&
        (data[reg::addr::ADCSRA] & 0xa0) == 0xa0 &&
@@ -129,7 +129,9 @@ void atmega32u4_t::adc328p_poll_trigger()
 void atmega32u4_t::adc328p_st_adcsrb(atmega32u4_t& c, uint16_t p, uint8_t x)
 {
     // 32U4 has MUX5, ADHSM and a fourth trigger select bit (Table 24-6).
-    c.data[p] = x & (c.is_328p() ? 0x47 : 0xef);
+    c.data[p] = x & (c.is_2560() ? 0x4f : c.is_328p() ? 0x47 : 0xef);
+    // Switching the trigger source can itself generate a positive edge;
+    // retain the previous selected signal level until the poll below.
     c.adc328p_poll_trigger();
 }
 
@@ -177,7 +179,7 @@ void atmega32u4_t::adc328p_start(bool triggered, bool continuous)
     adc_latched_mux = uint8_t(adc_mux());
     adc328p_sampled = false;
     // 7766J Table 24-1: first 32U4 sample at 14.5 clocks (328P 13.5).
-    adc328p_sample_cycle = start + (adc328p_first ? (is_328p() ? 27 : 29) * div / 2 :
+    adc328p_sample_cycle = start + (adc328p_first ? (is_32u4() ? 29 : 27) * div / 2 :
         triggered ? 2 * div : 3 * div / 2);
     adc328p_end_cycle = start + (adc328p_first ? 25 * div :
         triggered ? 27 * div / 2 : 13 * div);
@@ -210,7 +212,7 @@ void atmega32u4_t::adc328p_update()
     }
     control |= 0x10;
     adc_busy = false;
-    if((control & 0xa0) == 0xa0 && !(data[reg::addr::ADCSRB] & (is_328p() ? 7 : 15)))
+    if((control & 0xa0) == 0xa0 && !(data[reg::addr::ADCSRB] & (is_32u4() ? 15 : 7)))
         adc328p_start(false, true);
     else control &= ~0x40;
     schedule_interrupt_check();
@@ -218,7 +220,7 @@ void atmega32u4_t::adc328p_update()
 
 ARDENS_FORCEINLINE void atmega32u4_t::update_adc()
 {
-    if(is_328p() || jumperly_adc) { adc328p_update(); return; }
+    if(!is_32u4() || jumperly_adc) { adc328p_update(); return; }
     if(!adc_busy)
         return;
 

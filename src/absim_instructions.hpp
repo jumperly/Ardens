@@ -31,13 +31,13 @@ struct disassembled_instr_arg_t
         };
     };
     uint8_t type;
-    uint16_t val;
+    uint32_t val;
 };
 struct disassembled_instr_t
 {
     char const* name;
     enum { INSTR, OBJECT, SOURCE, SYMBOL} type;
-    uint16_t addr;
+    uint32_t addr;
     uint8_t obj_bytes;
     disassembled_instr_arg_t arg0;
     disassembled_instr_arg_t arg1;
@@ -140,6 +140,9 @@ enum instr_id_t
     INSTR_WDR,
     INSTR_SPM,
     INSTR_BREAK,
+    INSTR_ELPM,
+    INSTR_EIJMP,
+    INSTR_EICALL,
 
     // merged instrs
 
@@ -209,6 +212,9 @@ uint32_t instr_out     (atmega32u4_t& cpu, avr_instr_t const i);
 uint32_t instr_in      (atmega32u4_t& cpu, avr_instr_t const i);
 uint32_t instr_ldi     (atmega32u4_t& cpu, avr_instr_t const i);
 uint32_t instr_lpm     (atmega32u4_t& cpu, avr_instr_t const i);
+uint32_t instr_elpm    (atmega32u4_t& cpu, avr_instr_t const i);
+uint32_t instr_eijmp   (atmega32u4_t& cpu, avr_instr_t const i);
+uint32_t instr_eicall  (atmega32u4_t& cpu, avr_instr_t const i);
 uint32_t instr_brbs    (atmega32u4_t& cpu, avr_instr_t const i);
 uint32_t instr_brbc    (atmega32u4_t& cpu, avr_instr_t const i);
 uint32_t instr_lds     (atmega32u4_t& cpu, avr_instr_t const i);

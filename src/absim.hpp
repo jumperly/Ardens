@@ -370,7 +370,7 @@ private:
 
 struct avr_instr_t
 {
-    uint16_t word;
+    uint32_t word;
     uint8_t src;
     uint8_t dst;
     uint8_t func;
@@ -383,7 +383,7 @@ struct avr_instr_t
 
 // The instruction engine is shared by the AVR5 devices. Retain the upstream
 // type name for compatibility with the native Ardens frontend.
-enum class avr_device_t : uint32_t { atmega32u4 = 0, atmega328p = 1 };
+enum class avr_device_t : uint32_t { atmega32u4 = 0, atmega328p = 1, atmega2560 = 2 };
 
 struct atmega32u4_t
 {
@@ -393,15 +393,54 @@ struct atmega32u4_t
         PROG_SIZE_BYTES - BOOTLOADER_FLASH_BYTES;
     static constexpr size_t DATA_SIZE_BYTES = 2560 + 256;
 
-    std::array<uint8_t, DATA_SIZE_BYTES> data;
+#ifdef ARDENS_JUMPERLY
+    static constexpr size_t MAX_PROG_SIZE_BYTES = 256 * 1024;
+    static constexpr size_t MAX_DATA_SIZE_BYTES = 0x2200;
+    static constexpr size_t MAX_EEPROM_SIZE_BYTES = 4096;
+#else
+    static constexpr size_t MAX_PROG_SIZE_BYTES = PROG_SIZE_BYTES;
+    static constexpr size_t MAX_DATA_SIZE_BYTES = DATA_SIZE_BYTES;
+    static constexpr size_t MAX_EEPROM_SIZE_BYTES = 1024;
+#endif
+    std::array<uint8_t, MAX_DATA_SIZE_BYTES> data;
     avr_device_t device = avr_device_t::atmega32u4;
     bool is_328p() const { return device == avr_device_t::atmega328p; }
-    size_t data_size() const { return is_328p() ? 0x900 : DATA_SIZE_BYTES; }
+    bool is_2560() const {
+#ifdef ARDENS_JUMPERLY
+        return device == avr_device_t::atmega2560;
+#else
+        return false;
+#endif
+    }
+    bool is_32u4() const { return !is_328p() && !is_2560(); }
+    size_t program_size() const { return is_2560() ? 0x40000 : PROG_SIZE_BYTES; }
+    size_t data_size() const { return is_2560() ? 0x2200 : is_328p() ? 0x900 : DATA_SIZE_BYTES; }
+    size_t eeprom_size() const { return is_2560() ? 4096 : 1024; }
+    size_t sram_start() const { return is_2560() ? 0x200 : 0x100; }
+    uint32_t pc_mask() const { return uint32_t(program_size() / 2 - 1); }
+    uint8_t reset_cause_mask() const { return is_2560() ? 0x1f : is_328p() ? 0x0f : 0x3f; }
     // The backing store is sized for the largest supported AVR5. The 328P
     // must not expose the extra 512 bytes or the 32U4-only I/O registers.
     bool data_address_valid(uint16_t ptr) const
     {
         if(ptr >= data_size()) return false;
+        if(is_2560())
+        {
+            // ATmega2560 register summary; avr-libc iomxx0_1.h.
+            if(ptr < 0x20 || ptr >= 0x200) return true;
+            return (ptr >= 0x20 && ptr <= 0x48) ||
+                (ptr >= 0x4a && ptr <= 0x4e) || ptr == 0x50 || ptr == 0x51 ||
+                (ptr >= 0x53 && ptr <= 0x55) || ptr == 0x57 ||
+                (ptr >= 0x5b && ptr <= 0x61) || (ptr >= 0x64 && ptr <= 0x66) ||
+                (ptr >= 0x68 && ptr <= 0x75) || (ptr >= 0x78 && ptr <= 0x82) ||
+                (ptr >= 0x84 && ptr <= 0x8d) || (ptr >= 0x90 && ptr <= 0x92) ||
+                (ptr >= 0x94 && ptr <= 0x9d) || (ptr >= 0xa0 && ptr <= 0xa2) ||
+                (ptr >= 0xa4 && ptr <= 0xad) || (ptr >= 0xb0 && ptr <= 0xb4) ||
+                ptr == 0xb6 || (ptr >= 0xb8 && ptr <= 0xbd) ||
+                (ptr >= 0xc0 && ptr <= 0xd6 && (ptr & 7) != 3 && (ptr & 7) != 7) ||
+                (ptr >= 0x100 && ptr <= 0x10b) || (ptr >= 0x120 && ptr <= 0x122) ||
+                (ptr >= 0x124 && ptr <= 0x12d) || (ptr >= 0x130 && ptr <= 0x136 && ptr != 0x133);
+        }
         if(!is_328p() || ptr < 0x20 || ptr >= 0x100) return true;
         return (ptr >= 0x23 && ptr <= 0x2b) ||
             (ptr >= 0x35 && ptr <= 0x37) ||
@@ -418,6 +457,8 @@ struct atmega32u4_t
     uint8_t uart_base() const { return is_328p() ? 0xc0 : reg::addr::UCSR1A; }
     uint32_t adc_mux() const
     {
+        if(is_2560()) return (data[reg::addr::ADMUX] & 31) |
+            ((data[reg::addr::ADCSRB] & 8) << 2);
         return is_328p() ? data[reg::addr::ADMUX] & 15 :
             (data[reg::addr::ADMUX] & 31) | (data[reg::addr::ADCSRB] & 32);
     }
@@ -445,8 +486,8 @@ struct atmega32u4_t
 
     using ld_handler_t = uint8_t(*)(atmega32u4_t& cpu, uint16_t ptr);
     using st_handler_t = void(*)(atmega32u4_t& cpu, uint16_t ptr, uint8_t x);
-    std::array<ld_handler_t, 256> ld_handlers;
-    std::array<st_handler_t, 256> st_handlers;
+    std::array<ld_handler_t, 512> ld_handlers;
+    std::array<st_handler_t, 512> st_handlers;
 
     template<bool merged>
     ARDENS_FORCEINLINE uint8_t ld(uint16_t ptr)
@@ -478,6 +519,13 @@ struct atmega32u4_t
                 io_reg_accessed = true;
             if(st_handlers[ptr])
                 return st_handlers[ptr](*this, ptr, x);
+        }
+        if(is_2560())
+        {
+            if(ptr == 0x5b) x &= 3; // RAMPZ
+            if(ptr == 0x5c) x &= 1; // EIND
+            if(ptr == reg::addr::SPH) x &= 0x3f;
+            if(ptr == reg::addr::EEARH) x &= 0x0f;
         }
         if(data_address_valid(ptr)) data[ptr] = x;
     }
@@ -630,29 +678,42 @@ struct atmega32u4_t
         return x;
     }
 
-    std::array<uint8_t, PROG_SIZE_BYTES> prog; // program flash memory
-    std::array<uint8_t, 1024>  eeprom; // EEPROM
-    std::bitset<1024> eeprom_modified_bytes;
+    void push_pc(uint32_t address)
+    {
+        push(uint8_t(address));
+        push(uint8_t(address >> 8));
+        if(is_2560()) push(uint8_t(address >> 16));
+    }
+    uint32_t pop_pc()
+    {
+        uint32_t high = is_2560() ? uint32_t(pop()) << 16 : 0;
+        uint32_t mid = uint32_t(pop()) << 8;
+        return (high | mid | pop()) & (is_2560() ? pc_mask() : 0xffffu);
+    }
+
+    std::array<uint8_t, MAX_PROG_SIZE_BYTES> prog; // program flash memory
+    std::array<uint8_t, MAX_EEPROM_SIZE_BYTES> eeprom; // EEPROM
+    std::bitset<MAX_EEPROM_SIZE_BYTES> eeprom_modified_bytes;
     bool eeprom_modified;
     bool eeprom_dirty;
 
     // SREG after previous instruction (used for interrupt bit)
     uint8_t prev_sreg;
 
-    uint16_t pc;                       // program counter
+    uint32_t pc;                       // word program counter
 
-    uint16_t executing_instr_pc;
+    uint32_t executing_instr_pc;
 
     static constexpr size_t MAX_STACK_FRAMES = 1280;
     struct stack_frame_t 
     {
         uint64_t cycle;
-        uint16_t pc;
+        uint32_t pc;
         uint16_t sp;
     };
     std::array<stack_frame_t, MAX_STACK_FRAMES> stack_frames;
     uint32_t num_stack_frames;
-    ARDENS_FORCEINLINE void push_stack_frame(uint16_t ret_addr)
+    ARDENS_FORCEINLINE void push_stack_frame(uint32_t ret_addr)
     {
         (void)ret_addr;
 #ifndef ARDENS_NO_DEBUGGER
@@ -673,15 +734,15 @@ struct atmega32u4_t
 #endif
     }
 
-    static constexpr int MAX_INSTR_CYCLES = 4;
+    static constexpr int MAX_INSTR_CYCLES = 5;
 
-    uint16_t last_addr;
-    uint16_t num_instrs;
-    uint16_t num_instrs_total;
+    uint32_t last_addr;
+    uint32_t num_instrs;
+    uint32_t num_instrs_total;
     bool no_merged;
-    std::array<avr_instr_t, PROG_SIZE_BYTES / 2> decoded_prog;
-    std::array<avr_instr_t, PROG_SIZE_BYTES / 2> merged_prog; // decoded and merged instrs
-    std::array<disassembled_instr_t, PROG_SIZE_BYTES / 2> disassembled_prog;
+    std::array<avr_instr_t, MAX_PROG_SIZE_BYTES / 2> decoded_prog;
+    std::array<avr_instr_t, MAX_PROG_SIZE_BYTES / 2> merged_prog; // decoded and merged instrs
+    std::array<disassembled_instr_t, MAX_PROG_SIZE_BYTES / 2> disassembled_prog;
     bool program_loaded;
     bool decoded;
     void decode();
@@ -689,6 +750,7 @@ struct atmega32u4_t
     size_t addr_to_disassembled_index(uint16_t addr);
 
     static void st_handle_pin(atmega32u4_t& cpu, uint16_t ptr, uint8_t x);
+    static void mega_ext_st(atmega32u4_t&, uint16_t, uint8_t);
     static void st_handle_ddrd(atmega32u4_t& cpu, uint16_t ptr, uint8_t x);
     static void st_handle_port(atmega32u4_t& cpu, uint16_t ptr, uint8_t x);
 
@@ -749,11 +811,14 @@ struct atmega32u4_t
     void timer_external_clock_edge(unsigned timer_number, bool rising);
     void timer1_capture_sample(bool level, bool from_comparator = false);
     void timer3_capture_sample(bool level);
+    void timer4_capture_sample(bool level);
+    void timer5_capture_sample(bool level);
     // Comparator calls this on every ACO change; ACIC source selection is checked here.
     void timer1_capture_edge(bool high);
     static void timer2_handle_st_regs(atmega32u4_t&, uint16_t, uint8_t);
     static void timer2_handle_st_tcnt(atmega32u4_t&, uint16_t, uint8_t);
     static void timer2_handle_st_tifr(atmega32u4_t&, uint16_t, uint8_t);
+    static void timer2_handle_st_assr(atmega32u4_t&, uint16_t, uint8_t);
     static void timer0_handle_st_regs(atmega32u4_t& cpu, uint16_t ptr, uint8_t x);
     static void timer0_handle_st_tifr(atmega32u4_t& cpu, uint16_t ptr, uint8_t x);
     static void timer0_handle_st_tcnt(atmega32u4_t& cpu, uint16_t ptr, uint8_t x);
@@ -820,6 +885,11 @@ struct atmega32u4_t
 
     timer16_t timer1;
     timer16_t timer3;
+    timer16_t timer4mega{};
+    timer16_t timer5{};
+    static void mega_timer45_st(atmega32u4_t&, uint16_t, uint8_t);
+    static uint8_t mega_timer45_ld(atmega32u4_t&, uint16_t);
+    static void mega_timer45_tifr(atmega32u4_t&, uint16_t, uint8_t);
 
     // timer 4
     struct timer10_t
@@ -1191,6 +1261,7 @@ struct atmega32u4_t
     void schedule_interrupt_check();
     void check_all_interrupts();
     void check_328p_interrupts();
+    void check_2560_interrupts();
     bool check_interrupt(uint8_t vector, uint8_t flag, uint8_t& tifr);
 
     uint64_t cycle_count;
@@ -1219,8 +1290,9 @@ struct atmega32u4_t
     inline uint8_t SUT   () const { return (fuse_lo >> 4) & 0x3; }
     inline uint8_t CLKSEL() const { return (fuse_lo >> 0) & 0xf; }
     
-    inline uint16_t bootloader_address() const
+    inline uint32_t bootloader_address() const
     {
+        if(is_2560()) return 0x20000u - (4096u >> BOOTSZ());
         static uint16_t const ADDRS[4] = { 0x3800, 0x3c00, 0x3e00, 0x3f00 };
         return ADDRS[BOOTSZ() & 3];
     }

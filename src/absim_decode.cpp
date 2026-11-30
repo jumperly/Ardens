@@ -17,6 +17,8 @@ static void decode_instr(avr_instr_t& i, uint16_t w0, uint16_t w1)
     if(w0 == 0x9509) i.func = INSTR_ICALL;
     if(w0 == 0x9518) i.func = INSTR_RETI;
     if(w0 == 0x9409) i.func = INSTR_IJMP;
+    if(w0 == 0x9419) i.func = INSTR_EIJMP;
+    if(w0 == 0x9519) i.func = INSTR_EICALL;
     if(w0 == 0x95a8) i.func = INSTR_WDR;
     if(w0 == 0x9598) i.func = INSTR_BREAK;
     if(w0 == 0x95e8) i.func = INSTR_SPM;
@@ -107,18 +109,18 @@ static void decode_instr(avr_instr_t& i, uint16_t w0, uint16_t w1)
     }
 
     // lpm (simple)
-    if(w0 == 0x95c8)
+    if(w0 == 0x95c8 || w0 == 0x95d8)
     {
-        i.func = INSTR_LPM;
+        i.func = w0 == 0x95d8 ? INSTR_ELPM : INSTR_LPM;
         i.dst = 0;
         i.word = 2; // signifies simple
         return;
     }
 
     // lpm
-    if((w0 & 0xfe0e) == 0x9004)
+    if((w0 & 0xfe0c) == 0x9004)
     {
-        i.func = INSTR_LPM;
+        i.func = w0 & 2 ? INSTR_ELPM : INSTR_LPM;
         i.dst = (w0 >> 4) & 0x1f;
         i.word = w0 & 1; // post-increment bit
         return;
@@ -227,7 +229,7 @@ static void decode_instr(avr_instr_t& i, uint16_t w0, uint16_t w1)
     // jmp and call
     if((w0 & 0xfe0c) == 0x940c)
     {
-        i.word = w1 & 0x3fff;
+        i.word = uint32_t(w1) | (uint32_t(w0 & 1) << 16) | (uint32_t(w0 & 0x1f0) << 13);
         i.func = (w0 & 0x2) ? INSTR_CALL : INSTR_JMP;
         return;
     }
@@ -345,26 +347,32 @@ static void decode_instr(avr_instr_t& i, uint16_t w0, uint16_t w1)
 void atmega32u4_t::decode()
 {
     uint16_t w0, w1, lo, hi;
-    for(int i = 0; i < PROG_SIZE_BYTES / 2; ++i)
+    for(size_t i = 0; i < program_size() / 2; ++i)
     {
         lo = prog[i * 2 + 0];
         hi = prog[i * 2 + 1];
         w0 = lo | (hi << 8);
         w1 = 0;
-        if(i + 1 < PROG_SIZE_BYTES / 2)
+        if(i + 1 < program_size() / 2)
         {
             lo = prog[i * 2 + 2];
             hi = prog[i * 2 + 3];
             w1 = lo | (hi << 8);
         }
         decode_instr(decoded_prog[i], w0, w1);
+        auto& decoded = decoded_prog[i];
+        if(decoded.func == INSTR_JMP || decoded.func == INSTR_CALL)
+            decoded.word &= pc_mask();
+        if(!is_2560() && (decoded.func == INSTR_ELPM || decoded.func == INSTR_EIJMP ||
+            decoded.func == INSTR_EICALL))
+            decoded.func = INSTR_UNKNOWN;
     }
 
     // disassemble
     num_instrs = 0;
     num_instrs_total = 0;
-    uint16_t addr = 0;
-    while(addr + 1 < PROG_SIZE_BYTES)
+    uint32_t addr = 0;
+    while(addr + 1 < program_size())
     {
         auto const& i = decoded_prog[addr / 2];
         auto& d = disassembled_prog[num_instrs_total];

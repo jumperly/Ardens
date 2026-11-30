@@ -31,6 +31,78 @@ void atmega32u4_t::reset()
 
     sound_buffer.clear();
 
+    if(is_2560())
+    {
+        for(unsigned pin : {0x20u, 0x23u, 0x26u, 0x29u, 0x2cu, 0x2fu, 0x32u,
+                            0x100u, 0x103u, 0x106u, 0x109u})
+            st_handlers[pin] = st_handle_pin;
+        for(unsigned r : {0x3bu, 0x3cu, 0x3du, 0x68u, 0x69u, 0x6au,
+                          0x6bu, 0x6cu, 0x6du})
+            st_handlers[r] = mega_ext_st;
+        // CPU foundation only. Install handlers whose register semantics
+        // are shared and verified; never install 32U4 Timer4/USB handlers
+        // on the Mega USART0/2 or extended I/O register addresses.
+        st_handlers[reg::addr::EECR] = eeprom_handle_st_eecr;
+        st_handlers[reg::addr::TWCR] = twi_handle_st_twcr;
+        st_handlers[reg::addr::TWSR] = twi_handle_st_twsr;
+        st_handlers[reg::addr::TWDR] = twi_handle_st_twdr;
+        st_handlers[reg::addr::TWAR] = twi_handle_st_twar_or_twamr;
+        st_handlers[reg::addr::TWAMR] = twi_handle_st_twar_or_twamr;
+        st_handlers[reg::addr::SPCR] = spi_handle_st_spcr_or_spsr;
+        st_handlers[reg::addr::SPSR] = spi_handle_st_spcr_or_spsr;
+        st_handlers[reg::addr::SPDR] = spi_handle_st_spdr;
+        ld_handlers[reg::addr::SPSR] = spi_handle_ld_spsr;
+        ld_handlers[reg::addr::SPDR] = spi_handle_ld_spdr;
+        st_handlers[reg::addr::MCUSR] = st_handle_mcusr;
+        st_handlers[reg::addr::MCUCR] = st_handle_mcucr;
+        st_handlers[reg::addr::WDTCSR] = st_handle_wdtcsr;
+        ld_handlers[reg::addr::WDTCSR] = ld_handle_wdtcsr;
+        st_handlers[reg::addr::CLKPR] = st_handle_clkpr;
+        ld_handlers[reg::addr::CLKPR] = ld_handle_clkpr;
+        st_handlers[reg::addr::PRR0] = st_handle_prr0;
+        st_handlers[reg::addr::PRR1] = st_handle_prr1;
+        st_handlers[reg::addr::GTCCR] = st_handle_gtccr;
+        for(unsigned i = 0x6e; i <= 0x73; ++i)
+            st_handlers[i] = st_handler_timsk;
+        for(unsigned i = 0x44; i <= 0x48; ++i)
+            st_handlers[i] = timer0_handle_st_regs;
+        st_handlers[0x46] = timer0_handle_st_tcnt;
+        ld_handlers[0x46] = timer0_handle_ld_tcnt;
+        st_handlers[0x35] = timer0_handle_st_tifr;
+        for(unsigned i = 0xb0; i <= 0xb4; ++i)
+            st_handlers[i] = timer2_handle_st_regs;
+        st_handlers[0xb2] = timer2_handle_st_tcnt;
+        ld_handlers[0xb2] = timer0_handle_ld_tcnt;
+        st_handlers[0x37] = timer2_handle_st_tifr;
+        st_handlers[reg::addr::ASSR] = timer2_handle_st_assr;
+        for(unsigned i = 0x80; i <= 0x8d; ++i)
+        {
+            st_handlers[i] = timer1_handle_st_regs;
+            if(i >= 0x84) ld_handlers[i] = timer1_handle_ld_regs;
+        }
+        st_handlers[0x36] = timer1_handle_st_tifr;
+        for(unsigned i = 0x90; i <= 0x9d; ++i)
+        {
+            st_handlers[i] = timer3_handle_st_regs;
+            if(i >= 0x94) ld_handlers[i] = timer3_handle_ld_regs;
+        }
+        st_handlers[0x38] = timer3_handle_st_tifr;
+        for(unsigned base : {0xa0u, 0x120u})
+            for(unsigned i = base; i <= base + 0xd; ++i)
+            {
+                st_handlers[i] = mega_timer45_st;
+                if(i >= base + 4) ld_handlers[i] = mega_timer45_ld;
+            }
+        st_handlers[0x39] = st_handlers[0x3a] = mega_timer45_tifr;
+        st_handlers[reg::addr::ADCSRA] = adc_st_handle_adcsra;
+        st_handlers[reg::addr::ADCSRB] = adc328p_st_adcsrb;
+        st_handlers[reg::addr::ACSR] = adc328p_st_acsr;
+        ld_handlers[reg::addr::ADCL] = ld_handlers[reg::addr::ADCH] = adc328p_ld_result;
+        st_handlers[reg::addr::ADCL] = st_handlers[reg::addr::ADCH] = adc328p_ignore_result_write;
+        st_handlers[reg::addr::ADMUX] = adc328p_st_admux;
+        return;
+    }
+
     st_handlers[reg::addr::EECR] = eeprom_handle_st_eecr;
     st_handlers[reg::addr::PLLCSR] = pll_handle_st_pllcsr;
     st_handlers[reg::addr::SPCR] = spi_handle_st_spcr_or_spsr;
@@ -178,10 +250,10 @@ void atmega32u4_t::soft_reset(bool power_on)
     uint8_t pine = data[reg::addr::PINE];
     uint8_t pinf = data[reg::addr::PINF];
 
-    if((is_328p() || jumperly_owner) && !power_on)
+    if((!is_32u4() || jumperly_owner) && !power_on)
     {
-        uint8_t cause = data[reg::addr::MCUSR] & (is_328p() ? 0x0f : 0x3f);
-        std::fill(data.begin(), data.begin() + 0x100, 0);
+        uint8_t cause = data[reg::addr::MCUSR] & reset_cause_mask();
+        std::fill(data.begin(), data.begin() + sram_start(), 0);
         data[reg::addr::MCUSR] = cause;
         if(cause & reg::bit::MCUSR::WDRF)
             data[reg::addr::WDTCSR] = reg::bit::WDTCSR::WDE;
@@ -193,10 +265,12 @@ void atmega32u4_t::soft_reset(bool power_on)
     data[reg::addr::PINF] = pinf;
 
     // turn off TX/RX LEDs at reset (assume bootloader has turned them off)
-    data[reg::addr::PORTB] |= reg::bit::PORTB::PORTB0;
-    data[reg::addr::PORTD] |= reg::bit::PORTD::PORTD5;
-
-    data[reg::addr::PLLFRQ] = reg::bit::PLLFRQ::PDIV2;
+    if(!is_2560())
+    {
+        data[reg::addr::PORTB] |= reg::bit::PORTB::PORTB0;
+        data[reg::addr::PORTD] |= reg::bit::PORTD::PORTD5;
+        data[reg::addr::PLLFRQ] = reg::bit::PLLFRQ::PDIV2;
+    }
 
     pc = BOOTRST() ? bootloader_address() : 0;
     executing_instr_pc = pc;
@@ -222,10 +296,13 @@ void atmega32u4_t::soft_reset(bool power_on)
     timer2_prescaler_cycle = 0;
     timer1 = {};
     timer3 = {};
+    timer4mega = {};
+    timer5 = {};
     timer4 = {};
     timer_sync = {};
 
-    data[reg::addr::OCR4C] = timer4.ocrNc = timer4.ocrNc_next = timer4.top = 0xff;
+    if(!is_2560())
+        data[reg::addr::OCR4C] = timer4.ocrNc = timer4.ocrNc_next = timer4.top = 0xff;
 
     timer1.base_addr = reg::addr::TCCR1A;
     timer3.base_addr = reg::addr::TCCR3A;
@@ -237,6 +314,20 @@ void atmega32u4_t::soft_reset(bool power_on)
     timer3.prr_addr = reg::addr::PRR1;
     timer1.prr_mask = reg::bit::PRR0::PRTIM1;
     timer3.prr_mask = reg::bit::PRR1::PRTIM3;
+    if(is_2560())
+    {
+        timer3.prr_mask = 0x08;
+        timer4mega.base_addr = 0xa0;
+        timer5.base_addr = 0x120;
+        timer4mega.tifrN_addr = 0x39;
+        timer5.tifrN_addr = 0x3a;
+        timer4mega.timskN_addr = 0x72;
+        timer5.timskN_addr = 0x73;
+        timer4mega.prr_addr = timer5.prr_addr = reg::addr::PRR1;
+        timer4mega.prr_mask = 0x10;
+        timer5.prr_mask = 0x20;
+        timer4mega.next_update_cycle = timer5.next_update_cycle = UINT64_MAX;
+    }
 
     timer_sync.prev_update_cycle = cycle_count;
     timer4.prev_update_cycle = cycle_count;
@@ -325,7 +416,7 @@ void atmega32u4_t::soft_reset(bool power_on)
     min_stack = 0xffff;
     pushed_at_least_once = false;
 
-    if(!is_328p()) reset_usb();
+    if(is_32u4()) reset_usb();
 
     spm_prev_cycle = cycle_count;
     spm_busy = false;
@@ -351,9 +442,22 @@ void atmega32u4_t::soft_reset(bool power_on)
         for(unsigned i = 0x20; i < 0x100; ++i)
             if(!data_address_valid(i)) data[i] = 0;
     }
+    if(is_2560())
+    {
+        data[reg::addr::SPL] = 0xff;
+        data[reg::addr::SPH] = 0x21;
+        data[reg::addr::CLKPR] = CKDIV8() ? 3 : 0;
+        for(unsigned base : {0xc0u, 0xc8u, 0xd0u, 0x130u})
+        {
+            data[base] = 0x20; // UDRE
+            data[base + 2] = 0x06; // UCSZ[1:0]
+        }
+        for(unsigned i = 0x20; i < sram_start(); ++i)
+            if(!data_address_valid(i)) data[i] = 0;
+    }
 
     peripheral_queue.clear();
-    if(is_328p())
+    if(!is_32u4())
         peripheral_queue.schedule(watchdog_next_cycle, PQ_WATCHDOG);
     if(keep_eeprom_write)
         peripheral_queue.schedule(cycle_count + eeprom_program_cycles, PQ_EEPROM);

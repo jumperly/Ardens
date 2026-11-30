@@ -158,6 +158,8 @@ ARDENS_FORCEINLINE static bool timer0_running(atmega32u4_t const& cpu)
 template<bool Second = false>
 static void timer0_refresh_config(atmega32u4_t& cpu, bool force_active)
 {
+    // Power reduction must not transfer a pending PWM buffer to the active OCR.
+    if(cpu.is_2560() && !timer0_powered<Second>(cpu)) return;
     auto& timer = (Second ? cpu.timer2 : cpu.timer0);
     uint32_t old_divider = timer.divider;
     uint32_t cs = cpu.data[(Second ? reg::addr::TCCR2B : reg::addr::TCCR0B)] & 0x7;
@@ -493,6 +495,7 @@ ARDENS_FORCEINLINE static bool timer16_running(
 static void timer16_refresh_config(
     atmega32u4_t& cpu, atmega32u4_t::timer16_t& timer, bool force_active)
 {
+    if(cpu.is_2560() && !timer16_powered(cpu, timer)) return;
     uint32_t old_divider = timer.divider;
     uint32_t addr = timer.base_addr;
     uint32_t tccrNa = cpu.data[addr + 0x0];
@@ -817,8 +820,13 @@ static void sync_refresh_configs(atmega32u4_t& cpu, bool force_active)
 {
     timer0_refresh_config(cpu, force_active);
     timer16_refresh_config(cpu, cpu.timer1, force_active);
-    if(cpu.is_328p()) timer0_refresh_config<true>(cpu, force_active);
-    else timer16_refresh_config(cpu, cpu.timer3, force_active);
+    if(!cpu.is_32u4()) timer0_refresh_config<true>(cpu, force_active);
+    if(!cpu.is_328p()) timer16_refresh_config(cpu, cpu.timer3, force_active);
+    if(cpu.is_2560())
+    {
+        timer16_refresh_config(cpu, cpu.timer4mega, force_active);
+        timer16_refresh_config(cpu, cpu.timer5, force_active);
+    }
 }
 
 static void sync_reschedule(atmega32u4_t& cpu)
@@ -853,7 +861,21 @@ static void sync_reschedule(atmega32u4_t& cpu)
         next = std::min(next, cpu.timer3.next_update_cycle);
     }
 
-    if(cpu.is_328p())
+    if(cpu.is_2560())
+    {
+        for(auto* timer : {&cpu.timer4mega, &cpu.timer5})
+        {
+            uint64_t ticks = timer16_next_ticks(cpu, *timer);
+            timer->next_update_cycle = UINT64_MAX;
+            if(ticks != UINT64_MAX)
+            {
+                timer->next_update_cycle = cpu.timer_sync.prev_update_cycle +
+                    cycles_until_sync_ticks(phase, timer->divider, ticks);
+                next = std::min(next, timer->next_update_cycle);
+            }
+        }
+    }
+    if(!cpu.is_32u4())
     {
         uint64_t ticks2 = timer0_next_ticks<true>(cpu);
         cpu.timer2.next_update_cycle = UINT64_MAX;
@@ -879,7 +901,8 @@ static void sync_advance_to(atmega32u4_t& cpu, uint64_t target_cycle)
     bool any_running =
         timer0_running(cpu) ||
         timer16_running(cpu, cpu.timer1) ||
-        (!cpu.is_328p() && timer16_running(cpu, cpu.timer3));
+        (!cpu.is_328p() && timer16_running(cpu, cpu.timer3)) ||
+        (cpu.is_2560() && (timer16_running(cpu, cpu.timer4mega) || timer16_running(cpu, cpu.timer5)));
 
     if(!sync_tsm(cpu) && any_running)
     {
@@ -894,6 +917,10 @@ static void sync_advance_to(atmega32u4_t& cpu, uint64_t target_cycle)
             timer16_advance_ticks(
                 cpu, cpu.timer3,
                 ticks_from_sync_cycles(phase, cycles, cpu.timer3.divider));
+        if(cpu.is_2560())
+            for(auto* timer : {&cpu.timer4mega, &cpu.timer5})
+                if(timer16_running(cpu, *timer))
+                    timer16_advance_ticks(cpu, *timer, ticks_from_sync_cycles(phase, cycles, timer->divider));
 
         cpu.timer_sync.prescaler_cycle =
             uint32_t((phase + cycles) % SYNC_PRESCALER_PERIOD);
@@ -903,7 +930,7 @@ static void sync_advance_to(atmega32u4_t& cpu, uint64_t target_cycle)
         cpu.timer_sync.prescaler_cycle = 0;
     }
 
-    if(cpu.is_328p())
+    if(!cpu.is_32u4())
     {
         if(timer0_running<true>(cpu))
             timer0_advance_ticks<true>(cpu, ticks_from_sync_cycles(cpu.timer2_prescaler_cycle, cycles, cpu.timer2.divider));
@@ -919,17 +946,24 @@ void atmega32u4_t::timer_external_clock_edge(unsigned timer_number, bool rising)
     if(!timer328p_clk_io_running(*this) || sync_tsm(*this)) return;
     // CSn=6 samples the falling Tn edge, CSn=7 the rising edge.
     // The host provides those synchronized digital edge transitions at its MCU boundary.
+    timer16_t* timer = nullptr;
     uint8_t cs = 0;
     if(timer_number == 0)
         cs = data[reg::addr::TCCR0B] & 7;
-    else if(timer_number == 1)
-        cs = data[reg::addr::TCCR1B] & 7;
-    else return;
+    else
+    {
+        if(timer_number == 1) timer = &timer1;
+        else if(is_2560() && timer_number == 3) timer = &timer3;
+        else if(is_2560() && timer_number == 4) timer = &timer4mega;
+        else if(is_2560() && timer_number == 5) timer = &timer5;
+        else return;
+        cs = data[timer->base_addr + 1] & 7;
+    }
     if(cs != (rising ? 7 : 6)) return;
-    if((data[reg::addr::PRR0] & (timer_number == 0 ? 0x20 : 0x08)) != 0) return;
+    if(timer ? !timer16_powered(*this, *timer) : !timer0_powered(*this)) return;
     sync_advance_to(*this, cycle_count);
     if(timer_number == 0) timer0_advance_ticks(*this, 1);
-    else timer16_advance_ticks(*this, timer1, 1);
+    else timer16_advance_ticks(*this, *timer, 1);
     sync_reschedule(*this);
 }
 
@@ -1002,6 +1036,14 @@ void atmega32u4_t::timer3_capture_sample(bool level)
     if(is_328p()) return;
     timer16_capture_sample(*this, timer3, level, false);
 }
+void atmega32u4_t::timer4_capture_sample(bool level)
+{
+    if(is_2560()) timer16_capture_sample(*this, timer4mega, level, false);
+}
+void atmega32u4_t::timer5_capture_sample(bool level)
+{
+    if(is_2560()) timer16_capture_sample(*this, timer5, level, false);
+}
 
 void atmega32u4_t::timer1_capture_edge(bool high)
 {
@@ -1045,6 +1087,7 @@ ARDENS_FORCEINLINE static void sync_write_barrier(atmega32u4_t& cpu)
 
 void atmega32u4_t::timer0_handle_st_regs(atmega32u4_t& cpu, uint16_t ptr, uint8_t x)
 {
+    if(cpu.is_2560() && (cpu.data[reg::addr::PRR0] & 0x20)) return;
     sync_write_barrier(cpu);
     if(ptr == reg::addr::TCCR0B)
     {
@@ -1075,6 +1118,7 @@ uint8_t atmega32u4_t::timer0_handle_ld_tcnt(atmega32u4_t& cpu, uint16_t ptr)
 void atmega32u4_t::timer0_handle_st_tcnt(atmega32u4_t& cpu, uint16_t ptr, uint8_t x)
 {
     assert(ptr == reg::addr::TCNT0);
+    if(cpu.is_2560() && (cpu.data[reg::addr::PRR0] & 0x20)) return;
     sync_write_barrier(cpu);
     cpu.data[ptr] = x;
     cpu.timer0.tcnt = x;
@@ -1085,6 +1129,16 @@ void atmega32u4_t::timer0_handle_st_tcnt(atmega32u4_t& cpu, uint16_t ptr, uint8_
 
 void atmega32u4_t::timer2_handle_st_regs(atmega32u4_t& cpu, uint16_t ptr, uint8_t x)
 {
+    if(cpu.is_2560() && (cpu.data[reg::addr::PRR0] & 0x40)) return;
+    // Mega Rev3e has no TOSC clock connected. Asynchronous writes remain
+    // pending without its two synchronization edges (DS40002211A, ASSR).
+    if(cpu.is_2560() && (cpu.data[reg::addr::ASSR] & 0x20))
+    {
+        unsigned bit = ptr == reg::addr::TCCR2A ? 1 : ptr == reg::addr::TCCR2B ? 0 :
+            ptr == reg::addr::OCR2A ? 3 : 2;
+        cpu.data[reg::addr::ASSR] |= uint8_t(1u << bit);
+        return;
+    }
     sync_write_barrier(cpu);
     if(ptr == reg::addr::TCCR2B)
     {
@@ -1099,6 +1153,12 @@ void atmega32u4_t::timer2_handle_st_regs(atmega32u4_t& cpu, uint16_t ptr, uint8_
 
 void atmega32u4_t::timer2_handle_st_tcnt(atmega32u4_t& cpu, uint16_t ptr, uint8_t x)
 {
+    if(cpu.is_2560() && (cpu.data[reg::addr::PRR0] & 0x40)) return;
+    if(cpu.is_2560() && (cpu.data[reg::addr::ASSR] & 0x20))
+    {
+        cpu.data[reg::addr::ASSR] |= 0x10;
+        return;
+    }
     sync_write_barrier(cpu);
     cpu.data[ptr] = x;
     cpu.timer2.tcnt = x;
@@ -1113,9 +1173,23 @@ void atmega32u4_t::timer2_handle_st_tifr(atmega32u4_t& cpu, uint16_t ptr, uint8_
     cpu.schedule_interrupt_check();
 }
 
+void atmega32u4_t::timer2_handle_st_assr(atmega32u4_t& cpu, uint16_t ptr, uint8_t x)
+{
+    if(cpu.is_2560() && (cpu.data[reg::addr::PRR0] & 0x40)) return;
+    sync_write_barrier(cpu);
+    // The five update-busy bits are read-only; bit 7 is reserved.
+    // Returning to synchronous mode discards unsynchronized writes because
+    // no physical asynchronous oscillator exists in this board model.
+    cpu.data[ptr] = (x & 0x60) | ((x & 0x20) ? cpu.data[ptr] & 0x1f : 0);
+    sync_refresh_configs(cpu, false);
+    sync_reschedule(cpu);
+}
+
 static void timer16_handle_st_regs(
     atmega32u4_t& cpu, atmega32u4_t::timer16_t& timer, uint16_t ptr, uint8_t x)
 {
+    // DS40002211A 11.8: stopping the peripheral clock freezes its state.
+    if(cpu.is_2560() && (cpu.data[timer.prr_addr] & timer.prr_mask)) return;
     sync_write_barrier(cpu);
 
     if(ptr >= timer.base_addr + 0x4 &&
@@ -1190,10 +1264,12 @@ void atmega32u4_t::timer3_handle_st_tifr(atmega32u4_t& cpu, uint16_t ptr, uint8_
 static uint8_t timer16_handle_ld_reg16(
     atmega32u4_t& cpu, atmega32u4_t::timer16_t& timer, uint16_t ptr)
 {
+    // Inaccessible peripheral reads must not mutate the frozen TEMP latch.
+    if(cpu.is_2560() && !timer16_powered(cpu, timer)) return 0;
     cpu.update_sync_timers();
     // On the 328P OCR1A/B have ordinary readback. Only TCNT1 and ICR1 latch
     // the shared TEMP byte on a low-byte read (datasheet section 15.3).
-    if(cpu.is_328p() && ptr >= timer.base_addr + 0x8)
+    if(!cpu.is_32u4() && ptr >= timer.base_addr + 0x8)
         return cpu.data[ptr];
     if(ptr >= timer.base_addr + 0x4 &&
         ptr <= timer.base_addr + 0xd &&
@@ -1219,6 +1295,21 @@ uint8_t atmega32u4_t::timer1_handle_ld_regs(atmega32u4_t& cpu, uint16_t ptr)
 uint8_t atmega32u4_t::timer3_handle_ld_regs(atmega32u4_t& cpu, uint16_t ptr)
 {
     return timer16_handle_ld_reg16(cpu, cpu.timer3, ptr);
+}
+void atmega32u4_t::mega_timer45_st(atmega32u4_t& cpu, uint16_t ptr, uint8_t x)
+{
+    timer16_handle_st_regs(cpu, ptr >= 0x120 ? cpu.timer5 : cpu.timer4mega, ptr, x);
+}
+uint8_t atmega32u4_t::mega_timer45_ld(atmega32u4_t& cpu, uint16_t ptr)
+{
+    return timer16_handle_ld_reg16(cpu, ptr >= 0x120 ? cpu.timer5 : cpu.timer4mega, ptr);
+}
+void atmega32u4_t::mega_timer45_tifr(atmega32u4_t& cpu, uint16_t ptr, uint8_t x)
+{
+    auto& timer = ptr == 0x3a ? cpu.timer5 : cpu.timer4mega;
+    cpu.data[ptr] &= ~x;
+    timer.delayed_tifr_flags &= ~x;
+    cpu.schedule_interrupt_check();
 }
 
 ARDENS_FORCEINLINE static void timer10_update_ocrN(
@@ -1800,7 +1891,7 @@ void atmega32u4_t::st_handle_gtccr(atmega32u4_t& cpu, uint16_t ptr, uint8_t x)
     sync_write_barrier(cpu);
     if(x & (reg::bit::GTCCR::PSRSYNC | reg::bit::GTCCR::TSM))
         cpu.timer_sync.prescaler_cycle = 0;
-    if(cpu.is_328p() && (x & (reg::bit::GTCCR::PSRASY | reg::bit::GTCCR::TSM)))
+    if(!cpu.is_32u4() && (x & (reg::bit::GTCCR::PSRASY | reg::bit::GTCCR::TSM)))
         cpu.timer2_prescaler_cycle = 0;
     cpu.data[reg::addr::GTCCR] = x & reg::bit::GTCCR::TSM;
     sync_refresh_configs(cpu, false);

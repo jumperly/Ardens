@@ -129,7 +129,7 @@ void atmega32u4_t::spi_handle_st_spdr(
     if(!(spcr & MSTR) || cpu.spi_clock_cycles < 2)
         return;
 
-    if(cpu.is_328p())
+    if(!cpu.is_32u4())
     {
         if(cpu.spi_busy)
         {
@@ -209,7 +209,7 @@ ARDENS_FORCEINLINE void atmega32u4_t::update_spi()
         if(!spi_data_latched && cycle_count >= receive_cycle)
         {
             data[reg::addr::SPDR] = spi_datain_byte;
-            if(is_328p()) spi_slave_tx = spi_datain_byte;
+            if(!is_32u4()) spi_slave_tx = spi_datain_byte;
             spi_data_latched = true;
         }
         if(cycle_count >= spi_transmit_zero_cycle)

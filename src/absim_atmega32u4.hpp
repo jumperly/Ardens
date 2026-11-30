@@ -23,7 +23,7 @@ void atmega32u4_t::st_handle_prr0(
 {
     assert(ptr == reg::addr::PRR0);
     sync_write_barrier(cpu);
-    if(cpu.is_328p()) x &= 0xef; // PRR bit 4 is reserved.
+    if(cpu.is_328p() || cpu.is_2560()) x &= 0xef; // PRR0 bit 4 is reserved.
     cpu.data[reg::addr::PRR0] = x;
     // PRSPI (bit 2) gates the serial peripheral on both 328P and 32U4.
     if(x & reg::bit::PRR0::PRSPI)
@@ -43,18 +43,27 @@ void atmega32u4_t::st_handle_prr1(
 {
     assert(ptr == reg::addr::PRR1);
     sync_write_barrier(cpu);
-    timer4_write_barrier(cpu);
-    cpu.data[reg::addr::PRR1] = x;
+    if(cpu.is_32u4()) timer4_write_barrier(cpu);
+    cpu.data[reg::addr::PRR1] = cpu.is_2560() ? x & 0x3f : x;
     cpu.update_sync_timers();
-    cpu.update_timer4();
+    if(cpu.is_32u4()) cpu.update_timer4();
 }
 
 void atmega32u4_t::st_handle_pin(
     atmega32u4_t& cpu, uint16_t ptr, uint8_t x)
 {
+    if(cpu.is_2560() && ptr == 0x32) x &= 0x3f;
     cpu.data[ptr + 2] ^= x;
-    if(ptr == reg::addr::PINC)
+    if(!cpu.is_2560() && ptr == reg::addr::PINC)
         cpu.data[reg::addr::PINC] = cpu.data[reg::addr::PORTC];
+}
+
+void atmega32u4_t::mega_ext_st(atmega32u4_t& cpu, uint16_t ptr, uint8_t x)
+{
+    if(ptr == 0x3b || ptr == 0x3c) cpu.data[ptr] &= ~x;
+    else cpu.data[ptr] = ptr == 0x68 ? x & 7 : x;
+    cpu.schedule_interrupt_check();
+    cpu.adc328p_poll_trigger();
 }
 
 void atmega32u4_t::st_handle_ddrd(
@@ -85,9 +94,9 @@ void atmega32u4_t::st_handle_mcucr(
 void atmega32u4_t::st_handle_mcusr(
     atmega32u4_t& cpu, uint16_t ptr, uint8_t x)
 {
-    if(cpu.is_328p() || cpu.jumperly_owner)
+    if(!cpu.is_32u4() || cpu.jumperly_owner)
     {
-        cpu.data[ptr] &= x & (cpu.is_328p() ? 0x0f : 0x3f);
+        cpu.data[ptr] &= x & cpu.reset_cause_mask();
         if(cpu.data[ptr] & 8) cpu.data[reg::addr::WDTCSR] |= 8;
         return;
     }
@@ -104,7 +113,7 @@ void atmega32u4_t::st_handle_mcusr(
 void atmega32u4_t::st_handle_wdtcsr(
     atmega32u4_t& cpu, uint16_t ptr, uint8_t x)
 {
-    if(cpu.is_328p() || cpu.jumperly_owner)
+    if(!cpu.is_32u4() || cpu.jumperly_owner)
     {
         cpu.update_watchdog();
         uint8_t old = cpu.data[ptr];
@@ -162,10 +171,10 @@ void atmega32u4_t::st_handle_clkpr(atmega32u4_t& c, uint16_t p, uint8_t x)
         c.update_watchdog();
         c.update_eeprom();
         c.update_sync_timers();
-        if(!c.is_328p()) c.update_timer4();
+        if(c.is_32u4()) c.update_timer4();
         c.data[p] = std::min<uint8_t>(x & 15, 8);
         c.clkpr_unlock_until = 0;
-        if(!c.is_328p()) c.update_timer4();
+        if(c.is_32u4()) c.update_timer4();
         c.watchdog_next_cycle = c.cycle_count +
             (c.watchdog_divider - c.watchdog_divider_cycle + c.clock_divider() - 1) / c.clock_divider();
         c.peripheral_queue.reschedule(c.watchdog_next_cycle, PQ_WATCHDOG);
@@ -205,12 +214,12 @@ void atmega32u4_t::update_watchdog()
         // watchdog timeout
         uint8_t csr = data[reg::addr::WDTCSR];
         if((csr & reg::bit::WDTCSR::WDIE) &&
-            !((is_328p() || jumperly_owner) && (csr & 0xc8) == 0xc8))
+            !((!is_32u4() || jumperly_owner) && (csr & 0xc8) == 0xc8))
         {
             // interrupt
             data[reg::addr::WDTCSR] |= reg::bit::WDTCSR::WDIF;
             schedule_interrupt_check();
-            if((csr & reg::bit::WDTCSR::WDE) && !is_328p() && !jumperly_owner)
+            if((csr & reg::bit::WDTCSR::WDE) && is_32u4() && !jumperly_owner)
             {
                 // if also system reset, disable interrupt
                 data[reg::addr::WDTCSR] &= ~reg::bit::WDTCSR::WDIE;
@@ -222,9 +231,9 @@ void atmega32u4_t::update_watchdog()
             uint8_t old_reset_flags = data[reg::addr::MCUSR];
             soft_reset();
             data[reg::addr::MCUSR] |= reg::bit::MCUSR::WDRF;
-            if(is_328p() || jumperly_owner)
+            if(!is_32u4() || jumperly_owner)
             {
-                data[reg::addr::MCUSR] |= old_reset_flags & (is_328p() ? 0x0f : 0x3f);
+                data[reg::addr::MCUSR] |= old_reset_flags & reset_cause_mask();
                 data[reg::addr::WDTCSR] |= reg::bit::WDTCSR::WDE;
             }
             return;
@@ -406,7 +415,7 @@ void atmega32u4_t::enter_sleep328p()
     // SM=4 and 5 are reserved on this part.
     if(mode == 4 || mode == 5) return;
     update_sync_timers();
-    if(!is_328p()) update_timer4();
+    if(is_32u4()) update_timer4();
     sleep328p = true;
     sleep328p_mode = mode;
     sleep328p_start_cycle = cycle_count;
@@ -421,9 +430,10 @@ void atmega32u4_t::enter_sleep328p()
         }
     }
     update_sync_timers();
-    if(!is_328p()) update_timer4();
+    if(is_32u4()) update_timer4();
     active = false;
-    if((is_328p() || jumperly_adc) && mode <= 1 && (data[reg::addr::ADCSRA] & 0x80) && !adc_busy)
+    if((!is_32u4() || jumperly_adc) && (is_2560() ? mode == 1 : mode <= 1) &&
+       (data[reg::addr::ADCSRA] & 0x80) && !adc_busy)
         adc328p_start(false);
     schedule_interrupt_check();
 }
@@ -432,7 +442,7 @@ void atmega32u4_t::leave_sleep328p()
 {
     if(!sleep328p) return;
     update_sync_timers();
-    if(!is_328p()) update_timer4();
+    if(is_32u4()) update_timer4();
     uint64_t elapsed = cycle_count - sleep328p_start_cycle;
     auto shift = [elapsed](uint64_t& t) { if(t != UINT64_MAX) t += elapsed; };
     if(sleep328p_mode != 0)
@@ -453,12 +463,33 @@ void atmega32u4_t::leave_sleep328p()
     sleep328p = false;
     sleep328p_mode = 0;
     update_sync_timers();
-    if(!is_328p()) update_timer4();
+    if(is_32u4()) update_timer4();
 }
 
 bool atmega32u4_t::sleep328p_wake_allowed(uint8_t vector) const
 {
     if(!sleep328p || sleep328p_mode == 0) return true;
+    if(is_2560())
+    {
+        if(vector >= 2 && vector <= 16 && !(vector & 1))
+        {
+            unsigned n = vector / 2 - 1;
+            return n < 4 || !(data[reg::addr::EICRB] & (3u << (2 * (n - 4))));
+        }
+        if(vector >= 18 && vector <= 24) return true;
+        if(vector == 78)
+        {
+            switch(twi_status & 0xf8)
+            {
+            case 0x60: case 0x68: case 0x70: case 0x78: case 0xa8: case 0xb0: return true;
+            default: return false;
+            }
+        }
+        if(vector >= 26 && vector <= 30)
+            return (data[reg::addr::ASSR] & 0x20) &&
+                (sleep328p_mode == 1 || sleep328p_mode == 3 || sleep328p_mode == 7);
+        return sleep328p_mode == 1 && (vector == 58 || vector == 60 || vector == 80);
+    }
     if(!is_328p())
     {
         // 7766J sleep table: all deeper modes allow INT3:0, INT6 level,
@@ -512,15 +543,14 @@ ARDENS_FORCEINLINE bool atmega32u4_t::check_interrupt(
     //if(wakeup_cycles != 0) return false;
     assert(wakeup_cycles == 0);
     push_stack_frame(pc);
-    push(uint8_t(pc >> 0));
-    push(uint8_t(pc >> 8));
+    push_pc(pc);
     if(vector != 0 && (data[reg::addr::MCUCR] & reg::bit::MCUCR::IVSEL) != 0)
         pc = vector + bootloader_address();
     else
         pc = vector;
     tifr &= ~flag;
     data[reg::addr::SREG] &= ~reg::bit::SREG::I;
-    wakeup_cycles = 4;
+    wakeup_cycles = is_2560() ? 5 : 4;
     if(!active)
         wakeup_cycles += 4;
     active = false;
@@ -559,6 +589,7 @@ ARDENS_FORCEINLINE void atmega32u4_t::check_all_interrupts()
     if(wakeup_cycles != 0) return;
 
     if(is_328p()) { check_328p_interrupts(); return; }
+    if(is_2560()) { check_2560_interrupts(); return; }
 
     // handle interrupts here
     uint8_t i;
@@ -725,6 +756,74 @@ void atmega32u4_t::check_328p_interrupts()
     }
 }
 
+// ATmega2560 interrupt table: vectors occupy two instruction words.
+// Peripheral flag generation remains the responsibility of each device model.
+void atmega32u4_t::check_2560_interrupts()
+{
+    auto& eifr = data[reg::addr::EIFR];
+    uint8_t ext = eifr;
+    // INT0..3 = PD0..3, INT4..7 = PE4..7. Low-level requests
+    // remain asserted while the physical pad is low, even after vector entry.
+    for(unsigned n = 0; n < 8; ++n)
+    {
+        auto sense = data[n < 4 ? reg::addr::EICRA : reg::addr::EICRB];
+        if(!(sense & (3u << (2 * (n & 3)))))
+        {
+            uint8_t bit = uint8_t(1u << n);
+            ext &= ~bit;
+            if(!(data[n < 4 ? reg::addr::PIND : reg::addr::PINE] & bit)) ext |= bit;
+        }
+    }
+    for(unsigned n = 0; n < 8; ++n)
+        if(check_interrupt(2 + 2*n, ext & data[reg::addr::EIMSK] & (1u << n), eifr)) return;
+    auto& pcifr = data[reg::addr::PCIFR];
+    for(unsigned n = 0; n < 3; ++n)
+        if(check_interrupt(18 + 2*n, pcifr & data[reg::addr::PCICR] & (1u << n), pcifr)) return;
+    auto& wdt = data[reg::addr::WDTCSR];
+    if(check_interrupt(24, (wdt & 0x40) ? (wdt & 0x80) : 0, wdt))
+    {
+        if(wdt & 8) wdt &= ~0x40;
+        return;
+    }
+    auto timer8 = [&](unsigned n, unsigned vector) {
+        auto& f = data[0x35 + n];
+        uint8_t flags = f & data[0x6e + n];
+        return check_interrupt(vector, flags & 2, f) ||
+            check_interrupt(vector+2, flags & 4, f) ||
+            check_interrupt(vector+4, flags & 1, f);
+    };
+    auto timer16 = [&](unsigned n, unsigned vector) {
+        auto& f = data[0x35 + n];
+        uint8_t flags = f & data[0x6e + n];
+        return check_interrupt(vector, flags & 0x20, f) ||
+            check_interrupt(vector+2, flags & 2, f) ||
+            check_interrupt(vector+4, flags & 4, f) ||
+            check_interrupt(vector+6, flags & 8, f) ||
+            check_interrupt(vector+8, flags & 1, f);
+    };
+    auto uart = [&](unsigned base, unsigned vector) {
+        uint8_t dummy = data[base] & data[base + 1];
+        return check_interrupt(vector, dummy & 0x80, dummy) ||
+            check_interrupt(vector+2, dummy & 0x20, dummy) ||
+            check_interrupt(vector+4, dummy & 0x40, data[base]);
+    };
+    if(timer8(2, 26) || timer16(1, 32) || timer8(0, 42)) return;
+    if(check_interrupt(48, data[reg::addr::SPCR] & data[reg::addr::SPSR] & 0x80,
+        data[reg::addr::SPSR])) return;
+    if(uart(0xc0, 50)) return;
+    auto& acsr = data[reg::addr::ACSR];
+    if((acsr & 0x18) == 0x18 && check_interrupt(56, 0x10, acsr)) return;
+    auto& adc = data[reg::addr::ADCSRA];
+    if((adc & 0x18) == 0x18 && check_interrupt(58, 0x10, adc)) return;
+    uint8_t dummy = 1;
+    if((data[reg::addr::EECR] & 0x0a) == 0x08 && check_interrupt(60, 1, dummy)) return;
+    if(timer16(3, 62) || uart(0xc8, 72)) return;
+    if((data[reg::addr::TWCR] & 0x81) == 0x81 && check_interrupt(78, 1, dummy)) return;
+    if((data[reg::addr::SPMCSR] & 0x81) == 0x80 && check_interrupt(80, 1, dummy)) return;
+    if(timer16(4, 82) || timer16(5, 92) || uart(0xd0, 102)) return;
+    uart(0x130, 108);
+}
+
 size_t atmega32u4_t::addr_to_disassembled_index(uint16_t addr)
 {
     absim::disassembled_instr_t temp;
@@ -761,11 +860,11 @@ bool atmega32u4_t::advance_peripherals()
         case PQ_TIMER_SYNC: update_sync_timers(); break;
         case PQ_TIMER1: break;
         case PQ_TIMER3: break;
-        case PQ_TIMER4: update_timer4(); break;
-        case PQ_USB: update_usb(); break;
+        case PQ_TIMER4: if(is_32u4()) update_timer4(); break;
+        case PQ_USB: if(is_32u4()) update_usb(); break;
         case PQ_WATCHDOG: update_watchdog(); break;
         case PQ_EEPROM: update_eeprom(); break;
-        case PQ_PLL: update_pll(); break;
+        case PQ_PLL: if(is_32u4()) update_pll(); break;
         case PQ_ADC: update_adc(); break;
         case PQ_SPM: update_spm(); break;
         case PQ_TWI: update_twi(); break;
@@ -795,7 +894,7 @@ ARDENS_FORCEINLINE uint32_t atmega32u4_t::advance_cycle()
 #ifndef ARDENS_NO_DEBUGGER
         executing_instr_pc = pc;
 #endif
-        constexpr uint16_t last_pc = 0x4000;
+        const uint32_t last_pc = uint32_t(program_size() / 2);
         if(max_merged_cycles < 0 ||
 #ifndef ARDENS_NO_DEBUGGER
             no_merged ||
@@ -813,6 +912,7 @@ ARDENS_FORCEINLINE uint32_t atmega32u4_t::advance_cycle()
             prev_sreg = sreg;
             ++jumperly_instructions;
             cycles = INSTR_MAP[i.func](*this, i);
+            pc &= is_2560() ? pc_mask() : 0xffffu;
             assert(cycles <= MAX_INSTR_CYCLES);
             cycle_count += cycles;
         }
@@ -837,6 +937,7 @@ ARDENS_FORCEINLINE uint32_t atmega32u4_t::advance_cycle()
                 auto const& i = merged_prog[pc];
                 auto const old_sreg = sreg;
                 auto instr_cycles = INSTR_MAP[i.func](*this, i);
+                pc &= is_2560() ? pc_mask() : 0xffffu;
                 bool const i_changed = (old_sreg ^ sreg) & reg::bit::SREG::I;
                 assert(instr_cycles <= MAX_INSTR_CYCLES);
                 cycle_count += instr_cycles;
@@ -882,7 +983,7 @@ ARDENS_FORCEINLINE uint32_t atmega32u4_t::advance_cycle()
     if(~prev_sreg & sreg & reg::bit::SREG::I)
         peripheral_queue.schedule(cycle_count + 1, PQ_INTERRUPT);
 
-    if(!is_328p()) update_sound();
+    if(is_32u4()) update_sound();
 
     return cycles;
 }
@@ -890,7 +991,7 @@ ARDENS_FORCEINLINE uint32_t atmega32u4_t::advance_cycle()
 void atmega32u4_t::update_all()
 {
     update_sync_timers();
-    if(!is_328p()) { update_timer4(); update_usb(); update_sound(); }
+    if(is_32u4()) { update_timer4(); update_usb(); update_sound(); }
     update_twi();
 }
 

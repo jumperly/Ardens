@@ -100,6 +100,9 @@ instr_func_t const INSTR_MAP[NUM_INSTR] =
     instr_wdr,
     instr_spm,
     instr_break,
+    instr_elpm,
+    instr_eijmp,
+    instr_eicall,
 
     // merged instrs
 
@@ -158,7 +161,8 @@ bool instr_is_call(avr_instr_t i)
     return
         i.func == INSTR_CALL ||
         i.func == INSTR_RCALL ||
-        i.func == INSTR_ICALL;
+        i.func == INSTR_ICALL ||
+        i.func == INSTR_EICALL;
 }
 
 bool instr_is_ret(avr_instr_t i)
@@ -170,7 +174,7 @@ bool instr_is_ret(avr_instr_t i)
 
 ARDENS_FORCEINLINE static bool next_instr_is_two_words(atmega32u4_t const& cpu)
 {
-    if(cpu.pc + 1u >= cpu.decoded_prog.size())
+    if(cpu.pc + 1u >= cpu.program_size() / 2)
         return false;
     return instr_is_two_words(cpu.decoded_prog[cpu.pc + 1]);
 }
@@ -295,54 +299,63 @@ uint32_t instr_ijmp(atmega32u4_t& cpu, avr_instr_t i)
 
 uint32_t instr_rcall(atmega32u4_t& cpu, avr_instr_t i)
 {
-    uint16_t ret_addr = cpu.pc + 1;
+    uint32_t ret_addr = cpu.pc + 1;
     cpu.pc += (int16_t)i.word + 1;
     if(i.word != 0)
         cpu.push_stack_frame(ret_addr);
-    cpu.push(uint8_t(ret_addr >> 0));
-    cpu.push(uint8_t(ret_addr >> 8));
-    return 3;
+    cpu.push_pc(ret_addr);
+    return cpu.is_2560() ? 4 : 3;
 }
 
 uint32_t instr_call(atmega32u4_t& cpu, avr_instr_t i)
 {
-    uint16_t ret_addr = cpu.pc + 2;
+    uint32_t ret_addr = cpu.pc + 2;
     cpu.pc = i.word;
     cpu.push_stack_frame(ret_addr);
-    cpu.push(uint8_t(ret_addr >> 0));
-    cpu.push(uint8_t(ret_addr >> 8));
-    return 4;
+    cpu.push_pc(ret_addr);
+    return cpu.is_2560() ? 5 : 4;
 }
 
 uint32_t instr_icall(atmega32u4_t& cpu, avr_instr_t i)
 {
-    uint16_t ret_addr = cpu.pc + 1;
+    uint32_t ret_addr = cpu.pc + 1;
     cpu.pc = cpu.z_word();
     cpu.push_stack_frame(ret_addr);
-    cpu.push(uint8_t(ret_addr >> 0));
-    cpu.push(uint8_t(ret_addr >> 8));
-    return 3;
+    cpu.push_pc(ret_addr);
+    return cpu.is_2560() ? 4 : 3;
+}
+
+uint32_t instr_eijmp(atmega32u4_t& cpu, avr_instr_t i)
+{
+    (void)i;
+    cpu.pc = (uint32_t(cpu.data[0x5c] & 1) << 16) | cpu.z_word();
+    return 2;
+}
+
+uint32_t instr_eicall(atmega32u4_t& cpu, avr_instr_t i)
+{
+    uint32_t ret_addr = cpu.pc + 1;
+    instr_eijmp(cpu, i);
+    cpu.push_stack_frame(ret_addr);
+    cpu.push_pc(ret_addr);
+    return 4;
 }
 
 uint32_t instr_ret(atmega32u4_t& cpu, avr_instr_t i)
 {
-    uint16_t hi = cpu.pop();
-    uint16_t lo = cpu.pop();
-    cpu.pc = lo | (hi << 8);
+    cpu.pc = cpu.pop_pc();
     cpu.pop_stack_frame();
-    return 4;
+    return cpu.is_2560() ? 5 : 4;
 }
 
 uint32_t instr_reti(atmega32u4_t& cpu, avr_instr_t i)
 {
-    uint16_t hi = cpu.pop();
-    uint16_t lo = cpu.pop();
-    cpu.pc = lo | (hi << 8);
+    cpu.pc = cpu.pop_pc();
     cpu.data[reg::addr::SREG] |= reg::bit::SREG::I;
     cpu.io_reg_accessed = true;
     cpu.just_written = 0x5f;
     cpu.pop_stack_frame();
-    return 4;
+    return cpu.is_2560() ? 5 : 4;
 }
 
 uint32_t instr_movw(atmega32u4_t& cpu, avr_instr_t i)
@@ -588,7 +601,7 @@ uint32_t instr_lpm(atmega32u4_t& cpu, avr_instr_t i)
     // TODO: handle RWW errors (0x0000 - 0x37ff while RWWSB is set in SPMCSR)
     uint16_t z = cpu.z_word();
     uint8_t res = 0x00;
-    if(z < cpu.prog.size())
+    if(z < cpu.program_size())
         res = cpu.prog[z];
     if(cpu.spm_en_cycles != 0)
     {
@@ -610,8 +623,8 @@ uint32_t instr_lpm(atmega32u4_t& cpu, avr_instr_t i)
             switch(z)
             {
             case 0x0000: res = 0x1e; break;
-            case 0x0002: res = 0x95; break;
-            case 0x0004: res = cpu.is_328p() ? 0x0f : 0x87; break;
+            case 0x0002: res = cpu.is_2560() ? 0x98 : 0x95; break;
+            case 0x0004: res = cpu.is_2560() ? 0x01 : cpu.is_328p() ? 0x0f : 0x87; break;
             case 0x0001: res = 0x6d; break;
             default:
                 break;
@@ -627,6 +640,21 @@ uint32_t instr_lpm(atmega32u4_t& cpu, avr_instr_t i)
         cpu.gpr(30) = uint8_t(z >> 0);
         cpu.gpr(31) = uint8_t(z >> 8);
     }
+    return 3;
+}
+
+uint32_t instr_elpm(atmega32u4_t& cpu, avr_instr_t i)
+{
+    uint32_t z = (uint32_t(cpu.data[0x5b] & 3) << 16) | cpu.z_word();
+    cpu.gpr(i.dst) = cpu.prog[z];
+    if(i.word == 1)
+    {
+        z = (z + 1) & 0x3ffff;
+        cpu.gpr(30) = uint8_t(z);
+        cpu.gpr(31) = uint8_t(z >> 8);
+        cpu.data[0x5b] = uint8_t(z >> 16);
+    }
+    ++cpu.pc;
     return 3;
 }
 
