@@ -22,6 +22,7 @@ constexpr Pin pins[] = {
     {},{},{},{},{},{},{addr::PIND,5},
 };
 constexpr uint8_t ports[] = {addr::PINB,addr::PINC,addr::PIND,addr::PINE,addr::PINF};
+constexpr uint8_t ports328[] = {addr::PINB,addr::PINC,addr::PIND};
 // Arduino standard/eightanaloginputs numbering. ADC6/7 have no digital pads.
 constexpr Pin pins328p[] = {
     {addr::PIND,0},{addr::PIND,1},{addr::PIND,2},{addr::PIND,3},
@@ -48,6 +49,16 @@ struct Avr {
     atmega32u4_t cpu{};
     std::array<uint8_t,70> inputs{};
     std::array<int32_t,18> analog_mv{};
+    std::array<uint8_t,11> pin_sync_target{};
+    std::array<uint8_t,11> pin_sync_sample{};
+    std::array<uint64_t,11> pin_sync_due{};
+    std::array<bool,11> pin_sync_pending{};
+    std::array<uint8_t,6> alt_sync_stage1{};
+    std::array<uint8_t,6> alt_sync_stage2{};
+    std::array<uint8_t,6> alt_sync_sample{};
+    std::array<uint8_t,6> alt_sync_input{};
+    uint64_t alt_sync_last_cycle = 0;
+    bool alt_sync_clock_running = true;
     uint8_t last_pinb = 0, last_pinc = 0, last_pind = 0, last_pine = 0;
     uint8_t last_pinj = 0, last_pink = 0, last_pinl = 0;
     size_t serial_pos = 0;
@@ -132,6 +143,19 @@ struct Avr {
     Pin pin(unsigned gpio) const {
         if(gpio >= pin_count()) return {};
         return cpu.is_2560() ? pins2560[gpio] : cpu.is_328p() ? pins328p[gpio] : pins[gpio];
+    }
+    unsigned pin_sync_count() const {
+        return cpu.is_2560() ? std::size(ports2560) : cpu.is_328p() ?
+            std::size(ports328) : std::size(ports);
+    }
+    uint32_t pin_sync_reg(unsigned index) const {
+        return cpu.is_2560() ? ports2560[index] : cpu.is_328p() ?
+            ports328[index] : ports[index];
+    }
+    int pin_sync_index(uint32_t reg) const {
+        for(unsigned i=0; i<pin_sync_count(); ++i)
+            if(pin_sync_reg(i) == reg) return int(i);
+        return -1;
     }
     void request(Bus kind, uint32_t x = 0, uint32_t y = 0) {
         pending = kind;
@@ -235,6 +259,17 @@ struct Avr {
         pending = ready = NONE;
         cpu.jumperly_blocked = false;
         cpu.data[addr::PORTB] = cpu.data[addr::PORTD] = 0;
+        pin_sync_target.fill(0);
+        pin_sync_sample.fill(0);
+        pin_sync_due.fill(0);
+        pin_sync_pending.fill(false);
+        alt_sync_stage1.fill(0);
+        alt_sync_stage2.fill(0);
+        alt_sync_sample.fill(0);
+        alt_sync_input.fill(0);
+        alt_sync_last_cycle = cpu.cycle_count;
+        alt_sync_clock_running = timer328p_clk_io_running(cpu);
+        for(unsigned i=0; i<pin_sync_count(); ++i) cpu.data[pin_sync_reg(i)] = 0;
         cpu.data[addr::SPL] = 0xff;
         cpu.data[addr::SPH] = uint8_t((cpu.data_size() - 1) >> 8);
         cpu.ld_handlers[addr::PIND] = nullptr;
@@ -398,6 +433,15 @@ struct Avr {
         if(changed) cpu.schedule_interrupt_check();
     }
     void service_usb() {
+        // A missing VBUS detaches the native USB host. Discard both directions
+        // while detached so bytes typed into the virtual monitor cannot leak
+        // into a later enumeration and stale TX cannot be read after unplug.
+        if(!cpu.usb.host.attached) {
+            usb_rx.clear();
+            cpu.serial_bytes.clear();
+            serial_pos = 0;
+            return;
+        }
         if(usb_rx.empty() || !cpu.usb.host.control_line_state_set) return;
         auto& ep = cpu.usb.endpoints[2];
         if(!usb_ep_configured(ep) || usb_ep_in(ep) || usb_ep_type(ep) != USB_EPTYPE_BULK) return;
@@ -825,10 +869,34 @@ struct Avr {
         if(c.frequency == 0)
             return (or_mode ? oc1c != 0 : oc1c == 0) ? Pwm{} : a;
 
+        // When GTCCR synchronizes Timer0 and Timer1, equal-frequency channels
+        // can be phase-locked. Their high windows are correlated, not
+        // independent: same-polarity AND/OR is min/max duty; opposite polarity
+        // uses the complementary-window intersection/union. Only fall back to
+        // the mean-duty approximation when carrier phase cannot be represented.
+        const auto& t0 = cpu.timer0;
+        const auto& t1 = cpu.timer1;
+        const bool phase_aligned = a.frequency == c.frequency &&
+            t0.divider == t1.divider && t0.top == t1.top && t0.tcnt == t1.tcnt &&
+            t0.fast_pwm == t1.fast_pwm && t0.phase_correct == t1.phase_correct &&
+            t0.count_down == t1.count_down;
+        const uint32_t com0 = (cpu.data[addr::TCCR0A] >> 6) & 3;
+        const uint32_t com1 = (cpu.data[addr::TCCR1A] >> 2) & 3;
+        if(phase_aligned && com0 >= 2 && com1 >= 2)
+        {
+            double duty;
+            if(com0 == com1)
+                duty = or_mode ? std::max(a.duty, c.duty) : std::min(a.duty, c.duty);
+            else
+                duty = or_mode ? std::min(1.0, a.duty + c.duty) :
+                    std::max(0.0, a.duty + c.duty - 1.0);
+            return {a.frequency, duty};
+        }
+
         // The host exposes only one (frequency, duty) per pad. Independent
-        // Timer0/Timer1 PWM carriers cannot be represented exactly: retain
-        // the faster carrier and their mean AND/OR duty. PINB7 readback above
-        // still uses the actual Boolean combination of both hardware latches.
+        // carriers cannot be represented exactly: retain the faster carrier
+        // and their mean AND/OR duty. PINB7 readback above still uses the actual
+        // Boolean combination of both hardware latches.
         const double duty = or_mode ? 1 - (1 - a.duty) * (1 - c.duty) :
             a.duty * c.duty;
         return {std::max(a.frequency, c.frequency), duty};
@@ -862,7 +930,6 @@ struct Avr {
         }
         bool before = (acsr & 0x20) != 0, high = positive > negative;
         if(before == high) {
-            cpu.timer1_capture_edge(high);
             return;
         }
         acsr = uint8_t((acsr & ~0x20) | (high ? 0x20 : 0));
@@ -871,14 +938,14 @@ struct Avr {
             acsr |= 0x10;
             cpu.schedule_interrupt_check();
         }
-        cpu.timer1_capture_edge(high);
     }
     void refresh_inputs() {
-        if(cpu.is_2560()) { for(auto p : ports2560) cpu.data[p] = 0; }
-        else { for(auto p : ports) cpu.data[p] = 0; }
+        std::array<uint8_t,11> pin_targets{};
         for(unsigned gpio=0; gpio<pin_count(); ++gpio) {
             auto p = pin(gpio);
             if(!p.reg) continue;
+            const int sync_index = pin_sync_index(p.reg);
+            if(sync_index < 0) continue;
             auto d = drive(gpio);
             // PINx reads the physical OC output even when PWM overrides PORTx.
             // Keep the ABI's drive()/outputs() stable: sending each high-frequency
@@ -888,16 +955,120 @@ struct Avr {
             if((d == 2 && oc != 0) || (d == 1 && oc == 1) ||
                (d != 1 && d != 2 &&
                 (inputs[gpio] == 1 || (inputs[gpio] == 2 && d == 3))))
-                cpu.data[p.reg] |= uint8_t(1u << p.bit);
+                pin_targets[sync_index] |= uint8_t(1u << p.bit);
+        }
+        // The digital input synchronizer samples at the next system clock.
+        // Commit a sample that was captured on the preceding clock before
+        // observing the current pad level: otherwise a one-clock pulse that
+        // returns low at this edge would overwrite the pending high sample.
+        // An OUT changes the physical pad at the end of its instruction, so
+        // the immediately following IN still sees the previous sample; a NOP
+        // allows the new level to reach PINx. PWM/host pin state remains immediate.
+        for(unsigned i=0; i<pin_sync_count(); ++i) {
+            if(pin_sync_pending[i] && cpu.cycle_count >= pin_sync_due[i]) {
+                pin_sync_sample[i] = pin_sync_target[i];
+                pin_sync_pending[i] = false;
+            }
+            if(pin_targets[i] != pin_sync_target[i]) {
+                pin_sync_target[i] = pin_targets[i];
+                pin_sync_due[i] = cpu.cycle_count + 1;
+                pin_sync_pending[i] = true;
+            }
+            cpu.data[pin_sync_reg(i)] = pin_sync_sample[i];
         }
         refresh_comparator();
+        // Timer external-clock inputs, input-capture pins and the comparator
+        // capture route have their own
+        // alternate-function synchronizers. They sample the physical pad,
+        // not PINx's CPU-visible sample, and have a 2.5-3.5 clkI/O-cycle path
+        // (7766J §§10.3, 12.3, 14.5.1). Shift once per elapsed system clock so
+        // a one-clock pulse survives even when the next guest instruction is
+        // two cycles long.
+        auto physical_level = [&](uint32_t pin_reg, uint8_t mask) -> uint8_t {
+            const int index = pin_sync_index(pin_reg);
+            return index >= 0 && (pin_targets[unsigned(index)] & mask) ? 1 : 0;
+        };
+        std::array<uint8_t,6> alt_targets{};
+        if(cpu.is_2560()) {
+            alt_targets = {
+                physical_level(addr::PIND, 0x80), // T0 / PD7.
+                physical_level(0x109, 0x04), // T5 / PL2.
+                physical_level(0x109, 0x01), // ICP4 / PL0.
+                physical_level(0x109, 0x02), // ICP5 / PL1.
+                uint8_t((cpu.data[addr::ACSR] >> 5) & 1), // ACIC / ACO.
+                physical_level(addr::PIND, 0x10), // ICP1 / PD4.
+            };
+        } else if(cpu.is_328p()) {
+            alt_targets = {
+                physical_level(addr::PIND, 0x10), // T0 / PD4.
+                physical_level(addr::PIND, 0x20), // T1 / PD5.
+                physical_level(addr::PINB, 0x01), // ICP1 / PB0.
+                0,
+                uint8_t((cpu.data[addr::ACSR] >> 5) & 1), // ACIC / ACO.
+                0,
+            };
+        } else {
+            alt_targets = {
+                physical_level(addr::PIND, 0x80), // T0 / PD7.
+                physical_level(addr::PIND, 0x40), // T1 / PD6.
+                physical_level(addr::PIND, 0x10), // ICP1 / PD4.
+                physical_level(addr::PINC, 0x80), // ICP3 / PC7.
+                uint8_t((cpu.data[addr::ACSR] >> 5) & 1), // ACIC / ACO.
+                0,
+            };
+        }
+        const bool alt_clock_running = timer328p_clk_io_running(cpu);
+        if(alt_sync_clock_running) {
+            while(alt_sync_last_cycle < cpu.cycle_count) {
+                const auto previous = alt_sync_sample;
+                for(unsigned i=0; i<alt_sync_sample.size(); ++i) {
+                    alt_sync_sample[i] = alt_sync_stage2[i];
+                    alt_sync_stage2[i] = alt_sync_stage1[i];
+                    // refresh_inputs() runs immediately before the next CPU cycle.
+                    // The pad level captured at the preceding call is therefore
+                    // the value sampled by each elapsed clkI/O edge.
+                    alt_sync_stage1[i] = alt_sync_input[i];
+                }
+                ++alt_sync_last_cycle;
+                const uint64_t sample_cycle = alt_sync_last_cycle;
+                if(previous[0] != alt_sync_sample[0])
+                    cpu.timer_external_clock_edge(0, alt_sync_sample[0] != 0, sample_cycle, true);
+                if(previous[1] != alt_sync_sample[1])
+                    cpu.timer_external_clock_edge(
+                        cpu.is_2560() ? 5 : 1, alt_sync_sample[1] != 0, sample_cycle, true);
+                if(cpu.is_2560()) {
+                    cpu.timer4_capture_sample(alt_sync_sample[2] != 0, sample_cycle, true);
+                    cpu.timer5_capture_sample(alt_sync_sample[3] != 0, sample_cycle, true);
+                    cpu.timer1_capture_sample(alt_sync_sample[5] != 0, false, sample_cycle, true);
+                    cpu.timer1_capture_sample(alt_sync_sample[4] != 0, true, sample_cycle, true);
+                } else if(cpu.is_328p()) {
+                    cpu.timer1_capture_sample(alt_sync_sample[2] != 0, false, sample_cycle, true);
+                    cpu.timer1_capture_sample(alt_sync_sample[4] != 0, true, sample_cycle, true);
+                } else {
+                    cpu.timer1_capture_sample(alt_sync_sample[2] != 0, false, sample_cycle, true);
+                    cpu.timer3_capture_sample(alt_sync_sample[3] != 0, sample_cycle, true);
+                    cpu.timer1_capture_sample(alt_sync_sample[4] != 0, true, sample_cycle, true);
+                }
+            }
+        }
+        // clkI/O stops in ADC-noise-reduction and deeper sleep modes. Preserve
+        // the synchronizer stages, but do not shift through sleep cycles. On
+        // wake, rebase at the first live clock and resume sampling the current
+        // physical level; this keeps pulses wholly inside sleep from becoming
+        // stale timer/capture events.
+        if(!alt_clock_running || !alt_sync_clock_running)
+            alt_sync_last_cycle = cpu.cycle_count;
+        alt_sync_clock_running = alt_clock_running;
+        alt_sync_input = alt_targets;
+        // DIDR disconnects the digital input buffer, not the physical sample,
+        // output driver or analog comparator path. Mask the CPU-visible PINx
+        // value after synchronization so enabling/disabling DIDR is immediate
+        // and clearing DIDR restores the most recently synchronized level.
         if(cpu.is_2560()) {
             cpu.data[0x2f] &= uint8_t(~cpu.data[addr::DIDR0]);
             cpu.data[0x106] &= uint8_t(~cpu.data[addr::DIDR2]);
             cpu.data[addr::PINE] &= uint8_t(~((cpu.data[addr::DIDR1] & 3) << 2));
         } else if(cpu.is_328p()) {
-            // DIDR disconnects the digital input buffer, not the output driver
-            // or the comparator/ADC analog signal.
             cpu.data[addr::PINC] &= uint8_t(~(cpu.data[addr::DIDR0] & 0x3f));
             cpu.data[addr::PIND] &= uint8_t(~((cpu.data[addr::DIDR1] & 3) << 6));
         } else {
@@ -905,7 +1076,7 @@ struct Avr {
             const auto didr2 = cpu.data[addr::DIDR2];
             cpu.data[addr::PIND] &= uint8_t(~(((didr2 & 1) << 4) | ((didr2 & 6) << 5)));
             cpu.data[addr::PINB] &= uint8_t(~((didr2 & 0x38) << 1));
-            if(cpu.data[addr::DIDR1] & 1) cpu.data[addr::PINE] &= ~0x40;
+            if(cpu.data[addr::DIDR1] & 1) cpu.data[addr::PINE] &= uint8_t(~0x40);
         }
         auto pd = cpu.data[addr::PIND], pe = cpu.data[addr::PINE], pb = cpu.data[addr::PINB];
         const unsigned ss = spi_ss();
@@ -939,10 +1110,6 @@ struct Avr {
         auto pc = cpu.data[addr::PINC];
         if(cpu.is_2560()) {
             const auto pj = cpu.data[0x103], pk = cpu.data[0x106], pl = cpu.data[0x109];
-            if((last_pind ^ pd) & 0x80) cpu.timer_external_clock_edge(0, (pd & 0x80) != 0);
-            if((last_pinl ^ pl) & 4) cpu.timer_external_clock_edge(5, (pl & 4) != 0);
-            cpu.timer4_capture_sample((pl & 1) != 0);
-            cpu.timer5_capture_sample((pl & 2) != 0);
             // PCINT8=PE0, PCINT9..15=PJ0..6, PCINT16..23=PK0..7.
             auto changed = uint8_t(((last_pine ^ pe) & 1) | ((last_pinj ^ pj) << 1));
             if((cpu.data[addr::PCICR] & 2) && (changed & cpu.data[addr::PCMSK1])) cpu.data[addr::PCIFR] |= 2;
@@ -955,29 +1122,12 @@ struct Avr {
                 irq(n, (cpu.data[addr::EICRB] >> (2*(n-4))) & 3,
                     last_pine & (1u << n), pe & (1u << n));
         } else if(cpu.is_328p()) {
-            // T0=PD4/D4, T1=PD5/D5. External clock selection CSn=6/7
-            // counts the selected pin edge, independently of the CPU prescaler.
-            if((last_pind ^ pd) & 0x10)
-                cpu.timer_external_clock_edge(0, (pd & 0x10) != 0);
-            if((last_pind ^ pd) & 0x20)
-                cpu.timer_external_clock_edge(1, (pd & 0x20) != 0);
-            // ICP1=PB0/D8; this call also drains a pending four-clock
-            // noise-canceler capture when the pin remains stable.
-            cpu.timer1_capture_sample((pb & 1) != 0);
             for(unsigned n=0; n<2; ++n)
                 irq(n, (cpu.data[addr::EICRA] >> (2*n)) & 3,
                     last_pind & (1u << (n+2)), pd & (1u << (n+2)));
             if((cpu.data[addr::PCICR] & 2) && ((last_pinc ^ pc) & cpu.data[addr::PCMSK1])) cpu.data[addr::PCIFR] |= 2;
             if((cpu.data[addr::PCICR] & 4) && ((last_pind ^ pd) & cpu.data[addr::PCMSK2])) cpu.data[addr::PCIFR] |= 4;
         } else {
-            // ATmega32U4: T0=PD7/D6, T1=PD6/D12,
-            // ICP1=PD4/D4, ICP3=PC7/D13 (datasheet 7766J).
-            if((last_pind ^ pd) & 0x80)
-                cpu.timer_external_clock_edge(0, (pd & 0x80) != 0);
-            if((last_pind ^ pd) & 0x40)
-                cpu.timer_external_clock_edge(1, (pd & 0x40) != 0);
-            cpu.timer1_capture_sample((pd & 0x10) != 0);
-            cpu.timer3_capture_sample((pc & 0x80) != 0);
             for(unsigned n=0; n<4; ++n)
                 irq(n, (cpu.data[addr::EICRA] >> (2*n)) & 3,
                     last_pind & (1u << n), pd & (1u << n));
@@ -1030,6 +1180,15 @@ void avr_reset(Avr* a, uint32_t power_on) {
     a->cpu.soft_reset(power_on != 0);
     a->cpu.data[addr::MCUSR] |= power_on ? reg::bit::MCUSR::PORF : reg::bit::MCUSR::EXTRF;
     a->reset_ports();
+}
+void avr_usb_vbus(Avr* a, uint32_t connected, uint32_t signal_transition) {
+    if(!a->cpu.is_32u4()) return;
+    a->cpu.set_usb_vbus(connected != 0, signal_transition != 0);
+    if(!connected) {
+        a->usb_rx.clear();
+        a->cpu.serial_bytes.clear();
+        a->serial_pos = 0;
+    }
 }
 double avr_cycles(Avr* a) { return double(a->oscillator_cycles); }
 double avr_instructions(Avr* a) { return double(a->cpu.jumperly_instructions); }
@@ -1097,7 +1256,13 @@ int avr_uart_take(Avr* a, uint32_t port) {
     return -1;
 }
 void avr_uart_write(Avr* a, uint32_t port, uint32_t byte) {
-    if(port == 3 && a->cpu.is_32u4()) a->usb_rx.push_back(uint8_t(byte));
+    if(port == 3 && a->cpu.is_32u4()) {
+        if(a->cpu.usb.bus_state == USB_BUS_CONNECTED && a->cpu.usb.host.attached &&
+            a->cpu.data[addr::USBCON] & reg::bit::USBCON::USBE &&
+            !(a->cpu.data[addr::UDCON] & reg::bit::UDCON::DETACH))
+            a->usb_rx.push_back(uint8_t(byte));
+        return;
+    }
     if(!a->has_uart(port) || a->uart_clock_gated(port)) return;
     if(a->cpu.data[a->uart_base(port) + 1] & 0x10) {
         auto& q = a->uarts[port].uart_rx;

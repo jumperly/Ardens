@@ -941,9 +941,11 @@ static void sync_advance_to(atmega32u4_t& cpu, uint64_t target_cycle)
     cpu.timer_sync.prev_update_cycle = target_cycle;
 }
 
-void atmega32u4_t::timer_external_clock_edge(unsigned timer_number, bool rising)
+void atmega32u4_t::timer_external_clock_edge(
+    unsigned timer_number, bool rising, uint64_t sample_cycle, bool clock_running)
 {
-    if(!timer328p_clk_io_running(*this) || sync_tsm(*this)) return;
+    if(!clock_running || sync_tsm(*this)) return;
+    if(sample_cycle == UINT64_MAX) sample_cycle = cycle_count;
     // CSn=6 samples the falling Tn edge, CSn=7 the rising edge.
     // The host provides those synchronized digital edge transitions at its MCU boundary.
     timer16_t* timer = nullptr;
@@ -961,21 +963,23 @@ void atmega32u4_t::timer_external_clock_edge(unsigned timer_number, bool rising)
     }
     if(cs != (rising ? 7 : 6)) return;
     if(timer ? !timer16_powered(*this, *timer) : !timer0_powered(*this)) return;
-    sync_advance_to(*this, cycle_count);
+    sync_advance_to(*this, sample_cycle);
     if(timer_number == 0) timer0_advance_ticks(*this, 1);
     else timer16_advance_ticks(*this, *timer, 1);
     sync_reschedule(*this);
 }
 
 static void timer16_latch_capture(
-    atmega32u4_t& cpu, atmega32u4_t::timer16_t& timer)
+    atmega32u4_t& cpu, atmega32u4_t::timer16_t& timer, uint64_t sample_cycle)
 {
     if(cpu.data[timer.prr_addr] & timer.prr_mask) return;
     uint32_t wgm = (cpu.data[timer.base_addr] & 3) |
         ((cpu.data[timer.base_addr + 1] >> 1) & 12);
     // ICRn is TOP in these modes, so the input capture unit is disabled.
     if(wgm == 8 || wgm == 10 || wgm == 12 || wgm == 14) return;
-    cpu.update_sync_timers();
+    sync_advance_to(cpu, sample_cycle);
+    sync_refresh_configs(cpu, false);
+    sync_reschedule(cpu);
     set_word(cpu, timer.base_addr + 0x6, timer.tcnt);
     timer.icrN = timer.tcnt;
     set_timer_flags(cpu, timer.tifrN_addr, 0x20);
@@ -983,15 +987,16 @@ static void timer16_latch_capture(
 
 static void timer16_capture_sample(
     atmega32u4_t& cpu, atmega32u4_t::timer16_t& t,
-    bool level, bool from_comparator)
+    bool level, bool from_comparator, uint64_t sample_cycle, bool clock_running)
 {
+    if(sample_cycle == UINT64_MAX) sample_cycle = cpu.cycle_count;
     if(from_comparator) t.capture_comparator_level = level;
     else t.capture_pin_level = level;
     // ACIC selects the comparator input for Timer1 only.
     bool const use_comparator = &t == &cpu.timer1 &&
         (cpu.data[reg::addr::ACSR] & 0x04) != 0;
     bool const sample = use_comparator ? t.capture_comparator_level : t.capture_pin_level;
-    if(!timer328p_clk_io_running(cpu))
+    if(!clock_running)
     {
         t.capture_last_level = sample;
         t.capture_initialized = true;
@@ -1006,9 +1011,9 @@ static void timer16_capture_sample(
     }
     // Cancel a pending noise-filtered edge before committing if the level changed.
     if(sample != t.capture_last_level) t.capture_pending = false;
-    else if(t.capture_pending && cpu.cycle_count >= t.capture_pending_cycle + 4)
+    else if(t.capture_pending && sample_cycle >= t.capture_pending_cycle + 4)
     {
-        if(sample == t.capture_pending_level) timer16_latch_capture(cpu, t);
+        if(sample == t.capture_pending_level) timer16_latch_capture(cpu, t, sample_cycle);
         t.capture_pending = false;
     }
     if(sample == t.capture_last_level) return;
@@ -1017,32 +1022,33 @@ static void timer16_capture_sample(
     bool const wanted_rising = (cpu.data[t.base_addr + 1] & 0x40) != 0;
     t.capture_pending = false;
     if(rising != wanted_rising || (cpu.data[t.prr_addr] & t.prr_mask)) return;
-    if(!(cpu.data[t.base_addr + 1] & 0x80)) timer16_latch_capture(cpu, t);
+    if(!(cpu.data[t.base_addr + 1] & 0x80)) timer16_latch_capture(cpu, t, sample_cycle);
     else
     {
         t.capture_pending_level = sample;
-        t.capture_pending_cycle = cpu.cycle_count;
+        t.capture_pending_cycle = sample_cycle;
         t.capture_pending = true;
     }
 }
 
-void atmega32u4_t::timer1_capture_sample(bool level, bool from_comparator)
+void atmega32u4_t::timer1_capture_sample(
+    bool level, bool from_comparator, uint64_t sample_cycle, bool clock_running)
 {
-    timer16_capture_sample(*this, timer1, level, from_comparator);
+    timer16_capture_sample(*this, timer1, level, from_comparator, sample_cycle, clock_running);
 }
 
-void atmega32u4_t::timer3_capture_sample(bool level)
+void atmega32u4_t::timer3_capture_sample(bool level, uint64_t sample_cycle, bool clock_running)
 {
     if(is_328p()) return;
-    timer16_capture_sample(*this, timer3, level, false);
+    timer16_capture_sample(*this, timer3, level, false, sample_cycle, clock_running);
 }
-void atmega32u4_t::timer4_capture_sample(bool level)
+void atmega32u4_t::timer4_capture_sample(bool level, uint64_t sample_cycle, bool clock_running)
 {
-    if(is_2560()) timer16_capture_sample(*this, timer4mega, level, false);
+    if(is_2560()) timer16_capture_sample(*this, timer4mega, level, false, sample_cycle, clock_running);
 }
-void atmega32u4_t::timer5_capture_sample(bool level)
+void atmega32u4_t::timer5_capture_sample(bool level, uint64_t sample_cycle, bool clock_running)
 {
-    if(is_2560()) timer16_capture_sample(*this, timer5, level, false);
+    if(is_2560()) timer16_capture_sample(*this, timer5, level, false, sample_cycle, clock_running);
 }
 
 void atmega32u4_t::timer1_capture_edge(bool high)
@@ -1312,21 +1318,45 @@ void atmega32u4_t::mega_timer45_tifr(atmega32u4_t& cpu, uint16_t ptr, uint8_t x)
     cpu.schedule_interrupt_check();
 }
 
+static constexpr uint8_t TIMER4_OCR_A_MASK = 1u << 0;
+static constexpr uint8_t TIMER4_OCR_B_MASK = 1u << 1;
+static constexpr uint8_t TIMER4_OCR_C_MASK = 1u << 2;
+static constexpr uint8_t TIMER4_OCR_D_MASK = 1u << 3;
+static constexpr uint8_t TIMER4_OCR_ALL_MASK =
+    TIMER4_OCR_A_MASK | TIMER4_OCR_B_MASK | TIMER4_OCR_C_MASK | TIMER4_OCR_D_MASK;
+
 ARDENS_FORCEINLINE static void timer10_update_ocrN(
     atmega32u4_t& cpu,
-    atmega32u4_t::timer10_t& timer)
+    atmega32u4_t::timer10_t& timer,
+    uint8_t update_mask)
 {
     if(!timer.tlock)
     {
-        timer.ocrNa = timer.ocrNa_next;
-        timer.ocrNb = timer.ocrNb_next;
-        timer.ocrNc = timer.ocrNc_next;
-        timer.ocrNd = timer.ocrNd_next;
-
-        cpu.data[reg::addr::OCR4A] = uint8_t(timer.ocrNa);
-        cpu.data[reg::addr::OCR4B] = uint8_t(timer.ocrNb);
-        cpu.data[reg::addr::OCR4C] = uint8_t(timer.ocrNc);
-        cpu.data[reg::addr::OCR4D] = uint8_t(timer.ocrNd);
+        if(update_mask & TIMER4_OCR_A_MASK)
+        {
+            timer.ocrNa = timer.ocrNa_next;
+            cpu.data[reg::addr::OCR4A] = uint8_t(timer.ocrNa);
+        }
+        if(update_mask & TIMER4_OCR_B_MASK)
+        {
+            timer.ocrNb = timer.ocrNb_next;
+            cpu.data[reg::addr::OCR4B] = uint8_t(timer.ocrNb);
+        }
+        if(update_mask & TIMER4_OCR_C_MASK)
+        {
+            timer.ocrNc = timer.ocrNc_next;
+            timer.top = std::max<uint32_t>(3, timer.ocrNc);
+            timer.tov = timer.top;
+            cpu.data[reg::addr::OCR4C] = uint8_t(timer.ocrNc);
+        }
+        if(update_mask & TIMER4_OCR_D_MASK)
+        {
+            timer.ocrNd = timer.ocrNd_next;
+            cpu.data[reg::addr::OCR4D] = uint8_t(timer.ocrNd);
+        }
+        if(timer.tlock_release_pending &&
+            (update_mask & TIMER4_OCR_ALL_MASK) == TIMER4_OCR_ALL_MASK)
+            timer.tlock_release_pending = false;
     }
 }
 
@@ -1391,33 +1421,51 @@ static void timer4_refresh_config(atmega32u4_t& cpu, bool force_active)
     uint32_t tccr4d = cpu.data[reg::addr::TCCR4D];
     uint32_t tccr4e = cpu.data[reg::addr::TCCR4E];
 
+    bool was_tlock = timer.tlock;
     timer.tlock = (tccr4e & reg::bit::TCCR4E::TLOCK4) != 0;
     timer.enhc = (tccr4e & reg::bit::TCCR4E::ENHC4) != 0;
 
     uint32_t cs = tccr4b & 0xf;
     timer.divider = (cs == 0 ? 0 : 1u << (cs - 1));
 
-    bool channel_pwm_enabled =
-        (tccr4a & (reg::bit::TCCR4A::PWM4A | reg::bit::TCCR4A::PWM4B)) != 0 ||
-        (tccr4c & reg::bit::TCCR4C::PWM4D) != 0;
+    uint8_t pwm_update_mask = 0;
+    if(tccr4a & reg::bit::TCCR4A::PWM4A) pwm_update_mask |= TIMER4_OCR_A_MASK;
+    if(tccr4a & reg::bit::TCCR4A::PWM4B) pwm_update_mask |= TIMER4_OCR_B_MASK;
+    if(tccr4c & reg::bit::TCCR4C::PWM4D) pwm_update_mask |= TIMER4_OCR_D_MASK;
+    bool channel_pwm_enabled = pwm_update_mask != 0;
     uint32_t wgm = tccr4d & 0x3;
 
-    // Timer4's compare registers are commonly used as a synchronized PWM group
-    // even when only OC4A sound output is externally observable here.
-    bool buffered_pwm_updates = true;
-    timer.update_ocrN_at_top = buffered_pwm_updates && ((wgm & 0x1) == 0);
-    timer.update_ocrN_at_bottom = buffered_pwm_updates && ((wgm & 0x1) != 0);
+    if(timer.tlock)
+        timer.tlock_release_pending = false;
+    else if(was_tlock)
+        timer.tlock_release_pending = channel_pwm_enabled;
+
+    // PWM4A/B/D select PWM independently for their own compare channels. OCR4C
+    // is TOP, so it follows the buffered update boundary whenever any channel
+    // is in PWM mode. A non-PWM channel's OCR remains immediate even when a
+    // different Timer4 channel is generating PWM.
+    uint8_t buffered_update_mask = pwm_update_mask;
+    if(channel_pwm_enabled) buffered_update_mask |= TIMER4_OCR_C_MASK;
+    if(timer.tlock_release_pending) buffered_update_mask = TIMER4_OCR_ALL_MASK;
+    uint8_t immediate_update_mask = TIMER4_OCR_ALL_MASK & ~buffered_update_mask;
+    timer.update_ocrN_at_top_mask =
+        ((wgm & 0x1) == 0) ? buffered_update_mask : 0;
+    timer.update_ocrN_at_bottom_mask =
+        ((wgm & 0x1) != 0) ? buffered_update_mask : 0;
+    timer.update_ocrN_at_top = timer.update_ocrN_at_top_mask != 0;
+    timer.update_ocrN_at_bottom = timer.update_ocrN_at_bottom_mask != 0;
     timer.phase_correct = channel_pwm_enabled && ((wgm & 0x1) != 0);
     if(!timer.phase_correct)
         timer.count_down = false;
 
     bool stopped = !timer4_powered(cpu) || timer.divider == 0;
-    if(force_active || stopped || old_divider == 0 || !buffered_pwm_updates)
-        timer10_update_ocrN(cpu, timer);
+    uint8_t immediate_commit_mask =
+        (force_active || stopped || old_divider == 0) ? TIMER4_OCR_ALL_MASK : immediate_update_mask;
+    timer10_update_ocrN(cpu, timer, immediate_commit_mask);
     if(timer.update_ocrN_at_bottom && timer.tcnt == 0)
-        timer10_update_ocrN(cpu, timer);
+        timer10_update_ocrN(cpu, timer, timer.update_ocrN_at_bottom_mask);
     if(timer.update_ocrN_at_top && timer.tcnt == timer.top)
-        timer10_update_ocrN(cpu, timer);
+        timer10_update_ocrN(cpu, timer, timer.update_ocrN_at_top_mask);
 
     timer.top = std::max<uint32_t>(3, timer.ocrNc);
     timer.tov = timer.top;
@@ -1532,7 +1580,7 @@ static void timer4_tick_compare_blocked(atmega32u4_t& cpu, uint8_t& tifr)
         else
             tifr |= reg::bit::TIFR4::TOV4, tcnt = 0;
         if(timer.update_ocrN_at_top)
-            timer10_update_ocrN(cpu, timer);
+            timer10_update_ocrN(cpu, timer, timer.update_ocrN_at_top_mask);
         if(timer.com4a == 1) set_portc(cpu, true, false);
         if(timer.com4a == 2) set_portc7(cpu, true);
         if(timer.com4a == 3) set_portc7(cpu, false);
@@ -1597,7 +1645,7 @@ static void timer4_advance_ticks(atmega32u4_t& cpu, uint64_t ticks)
             ticks -= 1;
             if(timer.update_ocrN_at_top)
             {
-                timer10_update_ocrN(cpu, timer);
+                timer10_update_ocrN(cpu, timer, timer.update_ocrN_at_top_mask);
                 top = timer.top;
                 ocrNa = timer.enhc ? timer.ocrNa / 2 : timer.ocrNa;
                 ocrNb = timer.enhc ? timer.ocrNb / 2 : timer.ocrNb;

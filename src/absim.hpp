@@ -520,9 +520,11 @@ struct atmega32u4_t
             if(st_handlers[ptr])
                 return st_handlers[ptr](*this, ptr, x);
         }
+        // RAMPZ is present on ATmega32U4 and ATmega2560. Both implement
+        // only bits 1:0; keep reserved bits zero on the 32U4 as well.
+        if(ptr == 0x5b && !is_328p()) x &= 3; // RAMPZ
         if(is_2560())
         {
-            if(ptr == 0x5b) x &= 3; // RAMPZ
             if(ptr == 0x5c) x &= 1; // EIND
             if(ptr == reg::addr::SPH) x &= 0x3f;
             if(ptr == reg::addr::EEARH) x &= 0x0f;
@@ -806,13 +808,18 @@ struct atmega32u4_t
     timer8_t timer0;
     timer8_t timer2{};
     uint32_t timer2_prescaler_cycle = 0;
-    // On the 328P T0=PD4 (Arduino D4), T1=PD5 (D5), ICP1=PB0 (D8).
-    // Called after the host has sampled the physical pins for this MCU cycle.
-    void timer_external_clock_edge(unsigned timer_number, bool rising);
-    void timer1_capture_sample(bool level, bool from_comparator = false);
-    void timer3_capture_sample(bool level);
-    void timer4_capture_sample(bool level);
-    void timer5_capture_sample(bool level);
+    // Called by the board adapter with the synchronizer's actual sample cycle,
+    // not the later instruction boundary at which the host observes it.
+    void timer_external_clock_edge(unsigned timer_number, bool rising,
+        uint64_t sample_cycle = UINT64_MAX, bool clock_running = true);
+    void timer1_capture_sample(bool level, bool from_comparator = false,
+        uint64_t sample_cycle = UINT64_MAX, bool clock_running = true);
+    void timer3_capture_sample(bool level, uint64_t sample_cycle = UINT64_MAX,
+        bool clock_running = true);
+    void timer4_capture_sample(bool level, uint64_t sample_cycle = UINT64_MAX,
+        bool clock_running = true);
+    void timer5_capture_sample(bool level, uint64_t sample_cycle = UINT64_MAX,
+        bool clock_running = true);
     // Comparator calls this on every ACO change; ACIC source selection is checked here.
     void timer1_capture_edge(bool high);
     static void timer2_handle_st_regs(atmega32u4_t&, uint16_t, uint8_t);
@@ -918,6 +925,9 @@ struct atmega32u4_t
         bool count_down;
         bool update_ocrN_at_top;
         bool update_ocrN_at_bottom;
+        uint8_t update_ocrN_at_top_mask;
+        uint8_t update_ocrN_at_bottom_mask;
+        bool tlock_release_pending;
         bool compare_block_next_tick;
         bool tcnt_write_pending;
         bool tcnt_write_pending_seen;
@@ -936,6 +946,8 @@ struct atmega32u4_t
             a(com4a, tc4h_latch);
             a(tlock, enhc, phase_correct, count_down);
             a(update_ocrN_at_top, update_ocrN_at_bottom);
+            a(update_ocrN_at_top_mask, update_ocrN_at_bottom_mask);
+            a(tlock_release_pending);
             a(compare_block_next_tick, tcnt_write_pending, tcnt_write_pending_seen);
             a(start_delay_cycles);
             a(tcnt_write_value);
@@ -1222,6 +1234,7 @@ struct atmega32u4_t
     usb_state_t usb;
     static void usb_st_handler(atmega32u4_t& cpu, uint16_t ptr, uint8_t x);
     static uint8_t usb_ld_handler(atmega32u4_t& cpu, uint16_t ptr);
+    void set_usb_vbus(bool connected, bool signal_transition = true);
     void update_usb();
     void reset_usb();
 

@@ -255,12 +255,18 @@ void atmega32u4_t::twi_handle_st_twcr(
     uint8_t old = cpu.data[reg::addr::TWCR];
     uint8_t kept_flags = old & TWWC;
     uint8_t nw = uint8_t(x & (TWINT | TWEA | TWSTA | TWSTO | TWEN | TWIE));
+    const bool clear_twint = (nw & TWINT) != 0;
+    const bool twint_pending = (old & TWINT) != 0;
+    const bool start_stop_requested = (nw & (TWSTA | TWSTO)) != 0;
+    // TWINT is write-one-to-clear. A START/STOP request written while a
+    // previous TWINT is still pending is not accepted until software clears
+    // that flag; writing zero must leave the paused transfer untouched.
+    const bool advance_twi = clear_twint || (start_stop_requested && !twint_pending);
     // TWINT/START/STOP/TWEN=0 can replace an in-flight host transfer with
     // exactly the same pending enum. Only those commands invalidate its
     // deferred ACK token. Changing TWIE/TWEA without TWINT is benign and
     // must not strand the old byte with no new PQ_TWI event to complete it.
-    if(cpu.jumperly_twi_host_detached &&
-       (!(nw & TWEN) || (nw & (TWINT | TWSTA | TWSTO))))
+    if(cpu.jumperly_twi_host_detached && (!(nw & TWEN) || advance_twi))
         ++cpu.jumperly_twi_epoch;
 
     if(!(nw & TWEN))
@@ -278,10 +284,9 @@ void atmega32u4_t::twi_handle_st_twcr(
         return;
     }
 
-    // AVR TWI command writes can start a transfer by setting TWSTA/TWSTO even
-    // when TWINT is not included in the value being written. The current test
-    // suite relies on that startup path.
-    if(nw & (TWINT | TWSTA | TWSTO))
+    // A command can start from idle without TWINT=1, but it cannot clear an
+    // already-pending TWINT unless software explicitly writes the W1C bit.
+    if(advance_twi)
     {
         cpu.data[ptr] = uint8_t((nw & ~TWINT) | kept_flags);
         cpu.twi_pull_scl_low = false;
@@ -291,15 +296,7 @@ void atmega32u4_t::twi_handle_st_twcr(
     }
     else
     {
-        cpu.data[ptr] = uint8_t((old & TWINT) | nw | kept_flags);
-        if((old & TWINT) && (nw & (TWSTA | TWSTO)))
-        {
-            cpu.data[ptr] &= uint8_t(~TWINT);
-            cpu.twi_pull_scl_low = false;
-            twi_start_from_twcr(cpu);
-            if(cpu.twi_adapter)
-                cpu.twi_adapter->sync_bus_lines();
-        }
+        cpu.data[ptr] = uint8_t((nw & ~TWINT) | (twint_pending ? TWINT : 0) | kept_flags);
     }
 }
 

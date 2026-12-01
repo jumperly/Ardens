@@ -668,6 +668,32 @@ static void usb_detach(atmega32u4_t& cpu)
     usb_schedule(cpu);
 }
 
+void atmega32u4_t::set_usb_vbus(bool connected, bool signal_transition)
+{
+    bool was_connected = usb_bus_connected(*this);
+    if(was_connected == connected)
+        return;
+
+    usb.bus_state = connected ? USB_BUS_CONNECTED : USB_BUS_DISCONNECTED;
+    usb_update_vbus(*this);
+    // Runtime changes are visible through USBINT.VBUSTI; initial board state
+    // is seeded without inventing a power-on plug/unplug edge.
+    if(signal_transition)
+        data[reg::addr::USBINT] |= reg::bit::USBINT::VBUSTI;
+
+    if(connected)
+    {
+        if(usb_device_attached(*this))
+            usb_attach(*this);
+    }
+    else
+    {
+        usb_detach(*this);
+        usb_update_endpoint_interrupts(*this);
+    }
+    schedule_interrupt_check();
+}
+
 void atmega32u4_t::reset_usb()
 {
     usb_bus_state_t bus_state = usb.bus_state;
