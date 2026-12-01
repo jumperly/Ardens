@@ -94,6 +94,11 @@ void atmega32u4_t::st_handle_mcucr(
 void atmega32u4_t::st_handle_mcusr(
     atmega32u4_t& cpu, uint16_t ptr, uint8_t x)
 {
+    if(cpu.is_tiny13a())
+    {
+        cpu.data[ptr] &= x & 0x0f;
+        return;
+    }
     if(!cpu.is_32u4() || cpu.jumperly_owner)
     {
         cpu.data[ptr] &= x & cpu.reset_cause_mask();
@@ -161,6 +166,20 @@ uint8_t atmega32u4_t::ld_handle_clkpr(atmega32u4_t& c, uint16_t p)
 
 void atmega32u4_t::st_handle_clkpr(atmega32u4_t& c, uint16_t p, uint8_t x)
 {
+    if(c.is_tiny13a())
+    {
+        if(x == 0x80)
+        {
+            c.clkpr_unlock_until = c.cycle_count + 4;
+            c.data[p] = 0x80 | (c.data[p] & 0x0f);
+        }
+        else if(c.clkpr_unlock_until && c.cycle_count <= c.clkpr_unlock_until)
+        {
+            c.data[p] = x & 0x0f;
+            c.clkpr_unlock_until = 0;
+        }
+        return;
+    }
     if(x == 0x80)
     {
         c.clkpr_unlock_until = c.cycle_count + 4;
@@ -254,6 +273,20 @@ void atmega32u4_t::update_watchdog()
 void atmega32u4_t::st_handle_spmcsr(
     atmega32u4_t& cpu, uint16_t ptr, uint8_t x)
 {
+    if(cpu.is_tiny13a())
+    {
+        // ATtiny13A SPMCSR uses RFLB/PGWRT/PGERS/SELFPRGEN at bits 3..0.
+        // Only fuse/lock-byte reads are modelled; flash self-programming is
+        // deliberately left unsupported for this 1 KiB profile.
+        if(cpu.tiny_eeprom_write_pending) return;
+        cpu.spm_op = (x & 0x1f) == 0x09 ? cpu.SPM_OP_BLB_SET : cpu.SPM_OP_NONE;
+        cpu.spm_busy = cpu.spm_op != cpu.SPM_OP_NONE;
+        cpu.spm_en_cycles = cpu.spm_busy ? 4 : 0;
+        cpu.data[ptr] = cpu.spm_busy ? (x & 0x1f) : 0;
+        if(cpu.spm_busy)
+            cpu.peripheral_queue.reschedule(cpu.cycle_count + cpu.spm_en_cycles, PQ_SPM);
+        return;
+    }
     cpu.update_spm();
     if(cpu.spm_op != cpu.SPM_OP_NONE)
         x |= reg::bit::SPMCSR::SPMEN;
@@ -293,6 +326,272 @@ void atmega32u4_t::st_handle_spmcsr(
         cpu.peripheral_queue.schedule(cpu.cycle_count + cpu.spm_en_cycles, PQ_SPM);
     }
     cpu.data[ptr] = x;
+}
+
+void atmega32u4_t::start_tiny13a_adc()
+{
+    if(tiny_adc_busy || !(data[0x26] & 0x80)) return;
+    if(data[0x45] & 0x01)
+    {
+        data[0x26] &= ~0x40;
+        return;
+    }
+    if((data[0x26] & 0x20) && (data[0x23] & 0x07))
+    {
+        // Only free-running auto-trigger mode is implemented.
+        tiny_adc_busy = false;
+        return;
+    }
+    static constexpr uint8_t prescalers[] = { 2, 2, 4, 8, 16, 32, 64, 128 };
+    const uint32_t divider = prescalers[data[0x26] & 7];
+    const bool first = tiny_adc_first;
+    const uint32_t sample_half_cycles = first ? 27 : 3; // 13.5 / 1.5 ADC clocks.
+    const uint32_t conversion_adc_cycles = first ? 25 : 13;
+    tiny_adc_mux = data[0x27] & 3;
+    tiny_adc_admux = data[0x27];
+    tiny_adc_sampled = false;
+    tiny_adc_busy = true;
+    tiny_adc_sample_cycle = cycle_count + (sample_half_cycles * divider + 1) / 2;
+    tiny_adc_end_cycle = cycle_count + conversion_adc_cycles * divider;
+    peripheral_queue.schedule(tiny_adc_sample_cycle, PQ_ADC);
+}
+
+void atmega32u4_t::update_tiny13a_adc()
+{
+    if(!tiny_adc_busy) return;
+    if(data[0x45] & 0x01)
+    {
+        tiny_adc_busy = false;
+        data[0x26] &= ~0x40;
+        return;
+    }
+    if(!tiny_adc_sampled)
+    {
+        tiny_adc_sample = jumperly_adc ?
+            std::min<uint16_t>(1023, jumperly_adc(*this, tiny_adc_mux, (tiny_adc_admux >> 6) & 1)) : 0;
+        tiny_adc_sampled = true;
+        peripheral_queue.schedule(tiny_adc_end_cycle, PQ_ADC);
+        return;
+    }
+
+    const uint16_t result = tiny_adc_sample & 0x03ff;
+    if(tiny_adc_low_read)
+    {
+        tiny_adc_pending_result = result;
+        tiny_adc_result_pending = true;
+        tiny_adc_pending_left_adjust = (tiny_adc_admux & 0x20) != 0;
+    }
+    else
+    {
+        if(tiny_adc_admux & 0x20)
+        {
+            data[0x24] = uint8_t(((result >> 8) & 3) << 6);
+            data[0x25] = uint8_t(result >> 2);
+        }
+        else
+        {
+            data[0x24] = uint8_t(result);
+            data[0x25] = uint8_t(result >> 8);
+        }
+    }
+
+    data[0x26] |= 0x10; // ADIF
+    data[0x26] &= ~0x40; // ADSC
+    tiny_adc_busy = false;
+    tiny_adc_first = false;
+    if((data[0x26] & 0xa0) == 0xa0 && (data[0x23] & 7) == 0)
+    {
+        data[0x26] |= 0x40;
+        start_tiny13a_adc();
+    }
+}
+
+void atmega32u4_t::st_handle_tiny13a_eecr(
+    atmega32u4_t& cpu, uint16_t ptr, uint8_t x)
+{
+    if((x & 1) && !(x & 2) && !cpu.tiny_eeprom_write_pending)
+        cpu.data[0x3d] = cpu.eeprom[cpu.data[0x3e] & 0x3f];
+
+    uint8_t value = x & 0x38; // EEPM[1:0] and EERIE.
+    if(cpu.tiny_eeprom_master_enable_until > cpu.cycle_count)
+        value |= 0x04;
+    if(cpu.tiny_eeprom_write_pending)
+        value |= 0x02;
+
+    if((x & 0x04) && !(x & 0x02) && !cpu.tiny_eeprom_write_pending)
+    {
+        cpu.tiny_eeprom_master_enable_until = cpu.cycle_count + 4;
+        value |= 0x04;
+        cpu.peripheral_queue.reschedule(cpu.tiny_eeprom_master_enable_until, PQ_EEPROM);
+    }
+    if((x & 0x02) && (x & 0x30) != 0x30 && !cpu.tiny_eeprom_write_pending &&
+       cpu.tiny_eeprom_master_enable_until &&
+       cpu.cycle_count <= cpu.tiny_eeprom_master_enable_until)
+    {
+        cpu.tiny_eeprom_pending_addr = cpu.data[0x3e] & 0x3f;
+        cpu.tiny_eeprom_pending_data = cpu.data[0x3d];
+        cpu.tiny_eeprom_pending_mode = (x >> 4) & 3;
+        cpu.tiny_eeprom_done_cycle = cpu.cycle_count +
+            std::max<uint32_t>(1, 32640u / cpu.clock_divider()); // 3.4 ms at 9.6 MHz.
+        cpu.tiny_eeprom_write_pending = true;
+        cpu.tiny_eeprom_master_enable_until = 0;
+        value = (value & ~0x04) | 0x02;
+        cpu.peripheral_queue.reschedule(cpu.tiny_eeprom_done_cycle, PQ_EEPROM);
+    }
+    cpu.data[ptr] = value;
+}
+
+void atmega32u4_t::update_tiny13a_eeprom()
+{
+    if(tiny_eeprom_master_enable_until && cycle_count >= tiny_eeprom_master_enable_until)
+    {
+        data[0x3c] &= ~0x04;
+        tiny_eeprom_master_enable_until = 0;
+    }
+    if(!tiny_eeprom_write_pending || cycle_count < tiny_eeprom_done_cycle) return;
+
+    uint8_t& value = eeprom[tiny_eeprom_pending_addr & 0x3f];
+    switch(tiny_eeprom_pending_mode)
+    {
+    case 0: value = tiny_eeprom_pending_data; break; // erase and write
+    case 1: value = 0xff; break; // erase only
+    case 2: value &= tiny_eeprom_pending_data; break; // write only
+    default: break;
+    }
+    eeprom_modified_bytes.set(tiny_eeprom_pending_addr & 0x3f);
+    eeprom_modified = eeprom_dirty = true;
+    tiny_eeprom_write_pending = false;
+    tiny_eeprom_done_cycle = 0;
+    data[0x3c] &= ~0x02;
+}
+
+void atmega32u4_t::update_tiny13a_timer(uint32_t cycles)
+{
+    const uint8_t tccra = data[0x4f];
+    const uint8_t tccrb = data[0x53];
+    const uint8_t wgm = uint8_t((tccra & 3) | ((tccrb >> 1) & 4));
+    const uint8_t cs = tccrb & 7;
+    static constexpr uint16_t dividers[] = { 0, 1, 8, 64, 256, 1024, 0, 0 };
+    uint32_t divider = dividers[cs];
+    const uint8_t sleep_mode = (data[0x55] >> 3) & 3;
+    if((data[0x45] & 0x02) || (data[0x48] & 0x80) ||
+       (!active && sleep_mode != 0) || wgm == 4 || wgm == 6)
+        divider = 0;
+
+    const bool fast_pwm = wgm == 3 || wgm == 7;
+    const bool phase_correct = wgm == 1 || wgm == 5;
+    uint8_t top = (wgm == 2 || wgm == 5 || wgm == 7) ? data[0x56] : 0xff;
+    if(phase_correct && top == 0) top = 1;
+    timer0.divider = divider;
+    timer0.top = top;
+    timer0.tcnt = data[0x52];
+    timer0.ocrNa = data[0x56];
+    timer0.ocrNb = data[0x49];
+    timer0.fast_pwm = fast_pwm;
+    timer0.phase_correct = phase_correct;
+    if(!phase_correct) timer0.count_down = false;
+    if(!divider) return;
+
+    const uint8_t com_a = (tccra >> 6) & 3;
+    const uint8_t com_b = (tccra >> 4) & 3;
+    for(uint32_t elapsed = 0; elapsed < cycles; ++elapsed)
+    {
+        if(++tiny_timer_prescaler_cycle < divider) continue;
+        tiny_timer_prescaler_cycle -= divider;
+        const uint8_t current = data[0x52];
+        const bool counting_down = timer0.count_down;
+        uint8_t next = current;
+        bool bottom = false;
+        if(phase_correct)
+        {
+            if(timer0.count_down)
+            {
+                if(current == 0)
+                {
+                    timer0.count_down = false;
+                    next = 1;
+                }
+                else
+                {
+                    next = uint8_t(current - 1);
+                    if(next == 0)
+                    {
+                        timer0.count_down = false;
+                        bottom = true;
+                    }
+                }
+            }
+            else if(current >= top)
+            {
+            if(top <= 1)
+            {
+                timer0.count_down = false;
+                next = 0;
+                bottom = true;
+            }
+            else
+            {
+                timer0.count_down = true;
+                next = uint8_t(top - 1);
+            }
+            }
+            else next = uint8_t(current + 1);
+        }
+        else if((wgm == 2 && current >= top) ||
+                ((wgm == 3 || wgm == 7) && current >= top) ||
+                (wgm != 2 && wgm != 3 && wgm != 7 && current == 0xff))
+        {
+            next = 0;
+            bottom = wgm != 2;
+        }
+        else next = uint8_t(current + 1);
+
+        const bool compare_a = next == data[0x56];
+        const bool compare_b = next == data[0x49];
+        if(compare_a) data[0x58] |= 0x04;
+        if(compare_b) data[0x58] |= 0x08;
+        if(bottom) data[0x58] |= 0x02;
+
+        auto update_output = [](bool& output, uint8_t com, bool compare,
+            bool bottom_event, bool pwm, bool phase, bool down, bool toggle_a)
+        {
+            if(!com) return;
+            if(!pwm)
+            {
+                if(compare)
+                {
+                    if(com == 1) output = !output;
+                    else output = com == 3;
+                }
+            }
+            else if(phase)
+            {
+                if(bottom_event)
+                {
+                    if(com == 2) output = true;
+                    else if(com == 3) output = false;
+                }
+                else if(compare && com >= 2) output = com == 2 ? down : !down;
+            }
+            else if(bottom_event)
+            {
+                if(com == 2) output = true;
+                else if(com == 3) output = false;
+            }
+            else if(compare)
+            {
+                if(com == 2) output = false;
+                else if(com == 3) output = true;
+                else if(com == 1 && toggle_a) output = !output;
+            }
+        };
+        update_output(timer0.ocA, com_a, compare_a, bottom, fast_pwm || phase_correct,
+            phase_correct, counting_down, wgm == 0 || wgm == 2 || wgm == 7);
+        update_output(timer0.ocB, com_b, compare_b, bottom, fast_pwm || phase_correct,
+            phase_correct, counting_down, false);
+        data[0x52] = next;
+    }
+    timer0.tcnt = data[0x52];
 }
 
 void atmega32u4_t::execute_spm()
@@ -545,7 +844,8 @@ ARDENS_FORCEINLINE bool atmega32u4_t::check_interrupt(
     push_stack_frame(pc);
     xmem_extra_cycles = 0;
     push_pc(pc);
-    if(vector != 0 && (data[reg::addr::MCUCR] & reg::bit::MCUCR::IVSEL) != 0)
+    if(vector != 0 && !is_tiny13a() &&
+       (data[reg::addr::MCUCR] & reg::bit::MCUCR::IVSEL) != 0)
         pc = vector + bootloader_address();
     else
         pc = vector;
@@ -563,6 +863,45 @@ ARDENS_FORCEINLINE bool atmega32u4_t::check_interrupt(
 ARDENS_FORCEINLINE void atmega32u4_t::check_all_interrupts()
 {
     auto& sreg = data[reg::addr::SREG];
+    if(is_tiny13a())
+    {
+        if(!sleep328p && !(prev_sreg & sreg & reg::bit::SREG::I))
+            return;
+        check_stack_overflow();
+        if(wakeup_cycles != 0) return;
+
+        auto& gifr = data[0x5a];
+        const uint8_t gimsk = data[0x5b];
+        const uint8_t mcucr = data[0x55];
+        const uint8_t pinb = data[0x36];
+        uint8_t int0 = gifr & 0x40;
+        if(!(mcucr & 3) && !(pinb & 0x02)) int0 = 0x40;
+        if(check_interrupt(1, (gimsk & 0x40) ? int0 : 0, gifr)) return;
+        if(check_interrupt(2, (gimsk & 0x20) ? gifr & 0x20 : 0, gifr)) return;
+
+        auto& tifr0 = data[0x58];
+        const uint8_t timsk0 = data[0x59];
+        if(check_interrupt(3, tifr0 & timsk0 & 0x02, tifr0)) return;
+
+        const uint8_t eecr = data[0x3c];
+        if((eecr & 0x0a) == 0x08)
+        {
+            uint8_t dummy = 1;
+            if(check_interrupt(4, 1, dummy)) return;
+        }
+
+        auto& acsr = data[0x28];
+        if((acsr & 0x18) == 0x18 && check_interrupt(5, 0x10, acsr)) return;
+        if(check_interrupt(6, tifr0 & timsk0 & 0x04, tifr0)) return;
+        if(check_interrupt(7, tifr0 & timsk0 & 0x08, tifr0)) return;
+
+        auto& wdtcr = data[0x41];
+        if(check_interrupt(8, wdtcr & 0xc0, wdtcr)) return;
+        auto& adcsra = data[0x26];
+        if((adcsra & 0x18) == 0x18)
+            check_interrupt(9, 0x10, adcsra);
+        return;
+    }
     auto& udint = data[reg::addr::UDINT];
     auto& udien = data[reg::addr::UDIEN];
     auto& usbint = data[reg::addr::USBINT];
@@ -846,6 +1185,32 @@ size_t atmega32u4_t::addr_to_disassembled_index(uint32_t addr)
 
 bool atmega32u4_t::advance_peripherals()
 {
+    if(is_tiny13a())
+    {
+        for(;;)
+        {
+            if(jumperly_blocked) return false;
+            auto qi = peripheral_queue.next();
+            if(qi.cycle > cycle_count) break;
+            if(jumperly_gate && !jumperly_gate(*this, qi.type)) return false;
+            peripheral_queue.pop();
+            switch(qi.type)
+            {
+            case PQ_ADC: update_tiny13a_adc(); break;
+            case PQ_EEPROM: update_tiny13a_eeprom(); break;
+            case PQ_SPM:
+                spm_op = SPM_OP_NONE;
+                spm_busy = false;
+                spm_en_cycles = 0;
+                data[0x57] = 0;
+                break;
+            case PQ_INTERRUPT: check_all_interrupts(); break;
+            default: break;
+            }
+        }
+        check_all_interrupts();
+        return !jumperly_blocked;
+    }
     // Keep an unserved peripheral event in the queue until its host result is available.
     for(;;)
     {
@@ -917,7 +1282,7 @@ ARDENS_FORCEINLINE uint32_t atmega32u4_t::advance_cycle()
             ++jumperly_instructions;
             xmem_extra_cycles = 0;
             cycles = INSTR_MAP[i.func](*this, i);
-            pc &= is_2560() ? pc_mask() : 0xffffu;
+            pc &= is_2560() || is_tiny13a() ? pc_mask() : 0xffffu;
             assert(cycles <= MAX_INSTR_CYCLES);
             cycles += xmem_extra_cycles;
             xmem_extra_cycles = 0;
@@ -944,7 +1309,7 @@ ARDENS_FORCEINLINE uint32_t atmega32u4_t::advance_cycle()
                 auto const& i = merged_prog[pc];
                 auto const old_sreg = sreg;
                 auto instr_cycles = INSTR_MAP[i.func](*this, i);
-                pc &= is_2560() ? pc_mask() : 0xffffu;
+                pc &= is_2560() || is_tiny13a() ? pc_mask() : 0xffffu;
                 bool const i_changed = (old_sreg ^ sreg) & reg::bit::SREG::I;
                 assert(instr_cycles <= MAX_INSTR_CYCLES);
                 cycle_count += instr_cycles;
@@ -987,8 +1352,10 @@ ARDENS_FORCEINLINE uint32_t atmega32u4_t::advance_cycle()
 
     // if interrupts were just enabled, schedule interrupt check for next cycle
     // (allows next instruction to execute)
-    if(~prev_sreg & sreg & reg::bit::SREG::I)
+    if(!is_tiny13a() && (~prev_sreg & sreg & reg::bit::SREG::I))
         peripheral_queue.schedule(cycle_count + 1, PQ_INTERRUPT);
+
+    if(is_tiny13a()) update_tiny13a_timer(cycles);
 
     if(is_32u4()) update_sound();
 
@@ -997,6 +1364,11 @@ ARDENS_FORCEINLINE uint32_t atmega32u4_t::advance_cycle()
 
 void atmega32u4_t::update_all()
 {
+    if(is_tiny13a())
+    {
+        update_tiny13a_timer(0);
+        return;
+    }
     update_sync_timers();
     if(is_32u4()) { update_timer4(); update_usb(); update_sound(); }
     update_twi();

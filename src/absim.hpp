@@ -72,6 +72,7 @@ struct int_vector_info_t
     char const* desc;
 };
 extern std::array<int_vector_info_t, 43> const INT_VECTOR_INFO;
+extern std::array<int_vector_info_t, 10> const TINY13A_INT_VECTOR_INFO;
 
 struct twi_wire_state_t
 {
@@ -381,9 +382,14 @@ struct avr_instr_t
     uint8_t m2;
 };
 
-// The instruction engine is shared by the AVR5 devices. Retain the upstream
+// The instruction engine is shared by the supported AVR profiles. Retain the upstream
 // type name for compatibility with the native Ardens frontend.
-enum class avr_device_t : uint32_t { atmega32u4 = 0, atmega328p = 1, atmega2560 = 2 };
+enum class avr_device_t : uint32_t {
+    atmega32u4 = 0,
+    atmega328p = 1,
+    atmega2560 = 2,
+    attiny13a = 3,
+};
 
 struct atmega32u4_t
 {
@@ -405,6 +411,10 @@ struct atmega32u4_t
     std::array<uint8_t, MAX_DATA_SIZE_BYTES> data;
     avr_device_t device = avr_device_t::atmega32u4;
     bool is_328p() const { return device == avr_device_t::atmega328p; }
+    // The tiny profile models GPIO, Timer0, ADC, EEPROM and core interrupts.
+    // UART/SPI/TWI/USB, watchdog, comparator, external ADC/Timer0 clocks and
+    // fuse-enabled flash self-programming are intentionally unsupported.
+    bool is_tiny13a() const { return device == avr_device_t::attiny13a; }
     bool is_2560() const {
 #ifdef ARDENS_JUMPERLY
         return device == avr_device_t::atmega2560;
@@ -412,18 +422,63 @@ struct atmega32u4_t
         return false;
 #endif
     }
-    bool is_32u4() const { return !is_328p() && !is_2560(); }
-    size_t program_size() const { return is_2560() ? 0x40000 : PROG_SIZE_BYTES; }
-    size_t data_size() const { return is_2560() ? 0x2200 : is_328p() ? 0x900 : DATA_SIZE_BYTES; }
-    size_t eeprom_size() const { return is_2560() ? 4096 : 1024; }
-    size_t sram_start() const { return is_2560() ? 0x200 : 0x100; }
+    bool is_32u4() const { return device == avr_device_t::atmega32u4; }
+    size_t program_size() const { return is_tiny13a() ? 0x400 : is_2560() ? 0x40000 : PROG_SIZE_BYTES; }
+    size_t data_size() const { return is_tiny13a() ? 0xa0 : is_2560() ? 0x2200 : is_328p() ? 0x900 : DATA_SIZE_BYTES; }
+    size_t eeprom_size() const { return is_tiny13a() ? 64 : is_2560() ? 4096 : 1024; }
+    size_t sram_start() const { return is_tiny13a() ? 0x60 : is_2560() ? 0x200 : 0x100; }
     uint32_t pc_mask() const { return uint32_t(program_size() / 2 - 1); }
-    uint8_t reset_cause_mask() const { return is_2560() ? 0x1f : is_328p() ? 0x0f : 0x3f; }
+    uint8_t reset_cause_mask() const { return is_tiny13a() || is_328p() ? 0x0f : is_2560() ? 0x1f : 0x3f; }
     // The backing store is sized for the largest supported AVR5. The 328P
     // must not expose the extra 512 bytes or the 32U4-only I/O registers.
     bool data_address_valid(uint16_t ptr) const
     {
         if(ptr >= data_size()) return false;
+        if(is_tiny13a())
+        {
+            if(ptr < 0x20 || (ptr >= 0x60 && ptr <= 0x9f)) return true;
+            switch(ptr)
+            {
+            case 0x23: // ADCSRB
+            case 0x24: // ADCL
+            case 0x25: // ADCH
+            case 0x26: // ADCSRA
+            case 0x27: // ADMUX
+            case 0x28: // ACSR
+            case 0x34: // DIDR0
+            case 0x35: // PCMSK
+            case 0x36: // PINB
+            case 0x37: // DDRB
+            case 0x38: // PORTB
+            case 0x3c: // EECR
+            case 0x3d: // EEDR
+            case 0x3e: // EEARL
+            case 0x41: // WDTCR
+            case 0x45: // PRR
+            case 0x46: // CLKPR
+            case 0x48: // GTCCR
+            case 0x49: // OCR0B
+            case 0x4e: // DWDR
+            case 0x4f: // TCCR0A
+            case 0x50: // BODCR
+            case 0x51: // OSCCAL
+            case 0x52: // TCNT0
+            case 0x53: // TCCR0B
+            case 0x54: // MCUSR
+            case 0x55: // MCUCR
+            case 0x56: // OCR0A
+            case 0x57: // SPMCSR
+            case 0x58: // TIFR0
+            case 0x59: // TIMSK0
+            case 0x5a: // GIFR
+            case 0x5b: // GIMSK
+            case 0x5d: // SPL
+            case 0x5f: // SREG
+                return true;
+            default:
+                return false;
+            }
+        }
         if(is_2560())
         {
             // ATmega2560 register summary; avr-libc iomxx0_1.h.
@@ -457,6 +512,7 @@ struct atmega32u4_t
     uint8_t uart_base() const { return is_328p() ? 0xc0 : reg::addr::UCSR1A; }
     uint32_t adc_mux() const
     {
+        if(is_tiny13a()) return data[0x27] & 3;
         if(is_2560()) return (data[reg::addr::ADMUX] & 31) |
             ((data[reg::addr::ADCSRB] & 8) << 2);
         return is_328p() ? data[reg::addr::ADMUX] & 15 :
@@ -533,6 +589,32 @@ struct atmega32u4_t
         if(xmem_enabled() && ptr >= data_size())
             return xmem_transfer(ptr, false, 0);
         if(!data_address_valid(ptr)) return 0;
+        if(is_tiny13a() && ptr == 0x24)
+        {
+            tiny_adc_low_read = true;
+            return data[ptr];
+        }
+        if(is_tiny13a() && ptr == 0x25)
+        {
+            uint8_t value = data[ptr];
+            tiny_adc_low_read = false;
+            if(tiny_adc_result_pending)
+            {
+                if(tiny_adc_pending_left_adjust)
+                {
+                    data[0x24] = uint8_t(((tiny_adc_pending_result >> 8) & 3) << 6);
+                    data[0x25] = uint8_t(tiny_adc_pending_result >> 2);
+                }
+                else
+                {
+                    data[0x24] = uint8_t(tiny_adc_pending_result);
+                    data[0x25] = uint8_t(tiny_adc_pending_result >> 8);
+                }
+                tiny_adc_result_pending = false;
+                tiny_adc_pending_left_adjust = false;
+            }
+            return value;
+        }
         if(ptr < ld_handlers.size())
         {
             if(merged)
@@ -553,6 +635,66 @@ struct atmega32u4_t
             xmem_transfer(ptr, true, x); return;
         }
         if(!data_address_valid(ptr)) return;
+        if(is_tiny13a())
+        {
+            switch(ptr)
+            {
+            case 0x24: case 0x25: // ADC result registers are read-only.
+                return;
+            case 0x26: // ADCSRA
+            {
+                uint8_t old = data[ptr];
+                uint8_t value = x & 0xef;
+                if(!(x & 0x10)) value |= old & 0x10;
+                if(tiny_adc_busy && (old & 0x40)) value |= 0x40;
+                if(!(old & 0x80) && (value & 0x80)) tiny_adc_first = true;
+                if(!(value & 0x80))
+                {
+                    value &= ~0x40;
+                    tiny_adc_busy = false;
+                    peripheral_queue.reschedule(UINT64_MAX, PQ_ADC);
+                }
+                data[ptr] = value;
+                if((value & 0x80) && (x & 0x40) && !(old & 0x40))
+                    start_tiny13a_adc();
+                return;
+            }
+            case 0x27: x &= 0x63; break; // ADMUX
+            case 0x28: // ACSR: ACO is read-only and ACI is write-one-to-clear.
+            {
+                const uint8_t old = data[ptr];
+                data[ptr] = (x & 0xcb) | (old & 0x20) | ((x & 0x10) ? 0 : old & 0x10);
+                return;
+            }
+            case 0x34: x &= 0x0f; break; // DIDR0
+            case 0x35: x &= 0x3f; break; // PCMSK
+            case 0x36: data[0x38] ^= x & (RSTDISBL() ? 0x3f : 0x1f); return; // PINB toggles PORTB.
+            case 0x37: case 0x38: x &= RSTDISBL() ? 0x3f : 0x1f; break; // DDRB / PORTB
+            case 0x3c: st_handle_tiny13a_eecr(*this, ptr, x); return;
+            case 0x3e: x &= 0x3f; break; // EEARL
+            case 0x41: x &= 0x7f; break; // WDTCR; WDIF is not synthesized without a WDT model.
+            case 0x45: x &= 0x03; break; // PRR
+            case 0x46: st_handle_clkpr(*this, ptr, x); return;
+            case 0x48:
+                if(x & 1) tiny_timer_prescaler_cycle = 0;
+                x &= 0x80;
+                break;
+            case 0x4f: x &= 0xf3; break; // TCCR0A
+            case 0x50: x &= 0x03; break; // BODCR
+            case 0x51: x &= 0x7f; break; // OSCCAL
+            case 0x53: x &= 0x0f; break; // TCCR0B; force-compare strobes are not modelled.
+            case 0x54: data[ptr] &= x & 0x0f; return; // MCUSR flags are write-zero-to-clear.
+            case 0x55: x &= 0x7b; break; // MCUCR
+            case 0x57: st_handle_spmcsr(*this, ptr, x); return;
+            case 0x58: case 0x5a: data[ptr] &= ~x; return; // TIFR0 / GIFR W1C.
+            case 0x59: x &= 0x0e; break; // TIMSK0
+            case 0x5b: x &= 0x60; break; // GIMSK
+            default:
+                break;
+            }
+            data[ptr] = x;
+            return;
+        }
         if(ptr < st_handlers.size())
         {
             if(merged)
@@ -614,7 +756,7 @@ struct atmega32u4_t
     uint64_t clkpr_unlock_until = 0;
     uint64_t watchdog_unlock_until = 0;
     uint32_t clock_divider() const {
-        return 1u << std::min<unsigned>(data[reg::addr::CLKPR] & 15, 8);
+        return 1u << std::min<unsigned>(data[is_tiny13a() ? 0x46 : reg::addr::CLKPR] & 15, 8);
     }
     void enter_sleep328p();
     void leave_sleep328p();
@@ -625,12 +767,14 @@ struct atmega32u4_t
 
     ARDENS_FORCEINLINE uint16_t sp()
     {
+        if(is_tiny13a()) return data[0x5d];
         return (uint16_t)data[reg::addr::SPL] |
             ((uint16_t)data[reg::addr::SPH] << 8);
     }
 
     ARDENS_FORCEINLINE uint16_t sp() const
     {
+        if(is_tiny13a()) return data[0x5d];
         return (uint16_t)data[reg::addr::SPL] |
             ((uint16_t)data[reg::addr::SPH] << 8);
     }
@@ -705,7 +849,7 @@ struct atmega32u4_t
         st(tsp, x);
         --tsp;
         data[reg::addr::SPL] = uint8_t(tsp >> 0);
-        data[reg::addr::SPH] = uint8_t(tsp >> 8);
+        if(!is_tiny13a()) data[reg::addr::SPH] = uint8_t(tsp >> 8);
         pushed_at_least_once = true;
         check_stack_overflow(tsp);
     }
@@ -716,7 +860,7 @@ struct atmega32u4_t
         ++tsp;
         uint8_t x = ld(tsp);
         data[reg::addr::SPL] = uint8_t(tsp >> 0);
-        data[reg::addr::SPH] = uint8_t(tsp >> 8);
+        if(!is_tiny13a()) data[reg::addr::SPH] = uint8_t(tsp >> 8);
         return x;
     }
 
@@ -730,7 +874,7 @@ struct atmega32u4_t
     {
         uint32_t high = is_2560() ? uint32_t(pop()) << 16 : 0;
         uint32_t mid = uint32_t(pop()) << 8;
-        return (high | mid | pop()) & (is_2560() ? pc_mask() : 0xffffu);
+        return (high | mid | pop()) & (is_2560() || is_tiny13a() ? pc_mask() : 0xffffu);
     }
 
     std::array<uint8_t, MAX_PROG_SIZE_BYTES> prog; // program flash memory
@@ -848,6 +992,8 @@ struct atmega32u4_t
     timer8_t timer0;
     timer8_t timer2{};
     uint32_t timer2_prescaler_cycle = 0;
+    uint32_t tiny_timer_prescaler_cycle = 0;
+    void update_tiny13a_timer(uint32_t cycles);
     // Called by the board adapter with the synchronizer's actual sample cycle,
     // not the later instruction boundary at which the host observes it.
     void timer_external_clock_edge(unsigned timer_number, bool rising,
@@ -1136,6 +1282,32 @@ struct atmega32u4_t
     bool adc_busy;
     bool adc_nondeterminism;
 
+    // ATtiny13A's ADC and EEPROM use different register addresses and timing
+    // from the larger AVR profiles, so their small state machines are kept
+    // separate from the shared peripheral models.
+    bool tiny_adc_busy = false;
+    bool tiny_adc_sampled = false;
+    bool tiny_adc_first = true;
+    bool tiny_adc_low_read = false;
+    uint8_t tiny_adc_mux = 0;
+    uint8_t tiny_adc_admux = 0;
+    uint16_t tiny_adc_sample = 0;
+    uint16_t tiny_adc_pending_result = 0;
+    bool tiny_adc_result_pending = false;
+    bool tiny_adc_pending_left_adjust = false;
+    uint64_t tiny_adc_sample_cycle = 0;
+    uint64_t tiny_adc_end_cycle = 0;
+    void start_tiny13a_adc();
+    void update_tiny13a_adc();
+    static void st_handle_tiny13a_eecr(atmega32u4_t&, uint16_t, uint8_t);
+    uint64_t tiny_eeprom_master_enable_until = 0;
+    uint64_t tiny_eeprom_done_cycle = 0;
+    uint8_t tiny_eeprom_pending_addr = 0;
+    uint8_t tiny_eeprom_pending_data = 0xff;
+    uint8_t tiny_eeprom_pending_mode = 0;
+    bool tiny_eeprom_write_pending = false;
+    void update_tiny13a_eeprom();
+
     // ATmega328P ADC: separate sample-and-hold and conversion-complete events.
     bool adc328p_first = true;
     bool adc328p_sampled = false;
@@ -1378,24 +1550,39 @@ struct atmega32u4_t
     uint8_t fuse_hi;
     uint8_t fuse_ext;
 
-    inline bool HWBE   () const { return (fuse_ext & (1 << 3)) == 0; }
+    inline bool HWBE   () const { return !is_tiny13a() && (fuse_ext & (1 << 3)) == 0; }
 
-    inline bool OCDEN  () const { return (fuse_hi  & (1 << 7)) == 0; }
-    inline bool JTAGEN () const { return (fuse_hi  & (1 << 6)) == 0; }
-    inline bool SPIEN  () const { return (fuse_hi  & (1 << 5)) == 0; }
-    inline bool WDTON  () const { return (fuse_hi  & (1 << 4)) == 0; }
-    inline bool EESAVE () const { return (fuse_hi  & (1 << 3)) == 0; }
-    inline bool BOOTRST() const { return (fuse_hi  & (1 << 0)) == 0; }
+    inline bool OCDEN  () const { return !is_tiny13a() && (fuse_hi & (1 << 7)) == 0; }
+    inline bool JTAGEN () const { return !is_tiny13a() && (fuse_hi & (1 << 6)) == 0; }
+    inline bool SPIEN  () const { return is_tiny13a() ? (fuse_lo & (1 << 7)) == 0 : (fuse_hi & (1 << 5)) == 0; }
+    inline bool WDTON  () const { return is_tiny13a() ? (fuse_lo & (1 << 5)) == 0 : (fuse_hi & (1 << 4)) == 0; }
+    inline bool EESAVE () const { return is_tiny13a() ? (fuse_lo & (1 << 6)) == 0 : (fuse_hi & (1 << 3)) == 0; }
+    inline bool BOOTRST() const { return !is_tiny13a() && (fuse_hi & (1 << 0)) == 0; }
+    inline bool RSTDISBL() const { return is_tiny13a() && (fuse_hi & 1) == 0; }
+    inline bool SELFPRGEN() const { return is_tiny13a() ? (fuse_hi & (1 << 4)) == 0 : true; }
 
-    inline bool CKDIV8 () const { return (fuse_lo  & (1 << 7)) == 0; }
-    inline bool CKOUT  () const { return (fuse_lo  & (1 << 6)) == 0; }
+    inline bool CKDIV8 () const { return is_tiny13a() ? (fuse_lo & (1 << 4)) == 0 : (fuse_lo & (1 << 7)) == 0; }
+    inline bool CKOUT  () const { return !is_tiny13a() && (fuse_lo & (1 << 6)) == 0; }
 
-    inline uint8_t BOOTSZ() const { return (fuse_hi >> 1) & 0x3; }
-    inline uint8_t SUT   () const { return (fuse_lo >> 4) & 0x3; }
-    inline uint8_t CLKSEL() const { return (fuse_lo >> 0) & 0xf; }
+    inline uint8_t BOOTSZ() const { return is_tiny13a() ? 0 : (fuse_hi >> 1) & 0x3; }
+    inline uint8_t SUT   () const { return is_tiny13a() ? (fuse_lo >> 2) & 0x3 : (fuse_lo >> 4) & 0x3; }
+    inline uint8_t CLKSEL() const { return is_tiny13a() ? fuse_lo & 0x3 : fuse_lo & 0xf; }
+    inline uint8_t signature_byte(uint8_t index) const
+    {
+        static constexpr uint8_t tiny_signature[] = { 0x1e, 0x90, 0x07 };
+        static constexpr uint8_t mega32u4_signature[] = { 0x1e, 0x95, 0x87 };
+        static constexpr uint8_t mega328p_signature[] = { 0x1e, 0x95, 0x0f };
+        static constexpr uint8_t mega2560_signature[] = { 0x1e, 0x98, 0x01 };
+        if(index >= 3) return 0;
+        if(is_tiny13a()) return tiny_signature[index];
+        if(is_2560()) return mega2560_signature[index];
+        if(is_328p()) return mega328p_signature[index];
+        return mega32u4_signature[index];
+    }
     
     inline uint32_t bootloader_address() const
     {
+        if(is_tiny13a()) return 0;
         if(is_2560()) return 0x20000u - (4096u >> BOOTSZ());
         static uint16_t const ADDRS[4] = { 0x3800, 0x3c00, 0x3e00, 0x3f00 };
         return ADDRS[BOOTSZ() & 3];

@@ -25,6 +25,12 @@ void atmega32u4_t::reset()
     for(auto& h : ld_handlers) h = nullptr;
     for(auto& h : st_handlers) h = nullptr;
 
+    if(is_tiny13a())
+    {
+        ld_handlers[0x46] = ld_handle_clkpr;
+        return;
+    }
+
     adc_seed = 0xcafebabe;
     if(adc_nondeterminism)
         adc_seed = (uint32_t)std::random_device{}();
@@ -239,6 +245,71 @@ void atmega32u4_t::reset()
 
 void atmega32u4_t::soft_reset(bool power_on)
 {
+    if(is_tiny13a())
+    {
+        uint8_t cause = power_on ? 0 : data[0x54] & 0x0f;
+        if(power_on) data = {};
+        else std::fill(data.begin(), data.begin() + 0x60, 0);
+
+        pc = 0;
+        executing_instr_pc = 0;
+        just_read = just_written = 0xffffffff;
+        active = true;
+        wakeup_cycles = 0;
+        just_interrupted = false;
+        sleep328p = false;
+        sleep328p_mode = 0;
+        clkpr_unlock_until = watchdog_unlock_until = 0;
+        num_stack_frames = 0;
+        pushed_at_least_once = false;
+        autobreaks.reset();
+        prev_sreg = 0;
+        min_stack = 0xffff;
+        stack_check = 0x60;
+
+        timer0 = {};
+        timer0.next_update_cycle = UINT64_MAX;
+        timer2 = {};
+        timer2_prescaler_cycle = 0;
+        tiny_timer_prescaler_cycle = 0;
+
+        tiny_adc_busy = false;
+        tiny_adc_sampled = false;
+        tiny_adc_first = true;
+        tiny_adc_low_read = false;
+        tiny_adc_mux = tiny_adc_admux = 0;
+        tiny_adc_sample = 0;
+        tiny_adc_pending_result = 0;
+        tiny_adc_result_pending = false;
+        tiny_adc_pending_left_adjust = false;
+        tiny_adc_sample_cycle = tiny_adc_end_cycle = 0;
+        adc_busy = false;
+
+        tiny_eeprom_master_enable_until = 0;
+        if(power_on) tiny_eeprom_write_pending = false;
+        if(!tiny_eeprom_write_pending) tiny_eeprom_done_cycle = 0;
+
+        spm_prev_cycle = cycle_count;
+        spm_busy = false;
+        spm_op = SPM_OP_NONE;
+        spm_en_cycles = spm_cycles = 0;
+        erase_spm_buffer();
+        watchdog_divider = watchdog_divider_cycle = 0;
+        watchdog_prev_cycle = cycle_count;
+        watchdog_next_cycle = UINT64_MAX;
+        peripheral_queue.clear();
+        if(tiny_eeprom_write_pending)
+            peripheral_queue.schedule(tiny_eeprom_done_cycle, PQ_EEPROM);
+
+        data[0x54] = cause;
+        data[0x5d] = 0x9f;
+        data[0x46] = CKDIV8() ? 3 : 0;
+        data[0x51] = 0x6d; // Nominal 9.6 MHz RC calibration; per-die trim is unavailable.
+        data[0x57] = 0;
+        if(jumperly_reset) jumperly_reset(*this);
+        return;
+    }
+
     // EEPROM programming has its own timing. RESET/WDT with power present
     // must finish an already started write, at the original deadline.
     if(!power_on)

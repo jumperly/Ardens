@@ -196,11 +196,14 @@ uint32_t instr_unknown(atmega32u4_t& cpu, avr_instr_t i)
 uint32_t instr_wdr(atmega32u4_t& cpu, avr_instr_t i)
 {
     (void)i;
-    cpu.watchdog_divider_cycle = 0;
-    cpu.watchdog_prev_cycle = cpu.cycle_count;
-    cpu.watchdog_next_cycle = cpu.cycle_count +
-        (cpu.watchdog_divider + cpu.clock_divider() - 1) / cpu.clock_divider();
-    cpu.peripheral_queue.reschedule(cpu.watchdog_next_cycle, PQ_WATCHDOG);
+    if(!cpu.is_tiny13a())
+    {
+        cpu.watchdog_divider_cycle = 0;
+        cpu.watchdog_prev_cycle = cpu.cycle_count;
+        cpu.watchdog_next_cycle = cpu.cycle_count +
+            (cpu.watchdog_divider + cpu.clock_divider() - 1) / cpu.clock_divider();
+        cpu.peripheral_queue.reschedule(cpu.watchdog_next_cycle, PQ_WATCHDOG);
+    }
     cpu.pc += 1;
     return 1;
 }
@@ -208,6 +211,16 @@ uint32_t instr_wdr(atmega32u4_t& cpu, avr_instr_t i)
 uint32_t instr_spm(atmega32u4_t& cpu, avr_instr_t i)
 {
     (void)i;
+    if(cpu.is_tiny13a())
+    {
+        if(cpu.SELFPRGEN())
+        {
+            cpu.autobreak(AB_UNKNOWN_INSTR); // Self-programming is not modelled.
+            return 1;
+        }
+        cpu.pc += 1;
+        return 3; // The factory fuse disables SPM, so the instruction has no effect.
+    }
     cpu.execute_spm();
     cpu.pc += 1;
     return 1;
@@ -612,7 +625,7 @@ uint32_t instr_lpm(atmega32u4_t& cpu, avr_instr_t i)
             {
             case 0x0000: res = cpu.fuse_lo; break;
             case 0x0001: res = cpu.lock; break;
-            case 0x0002: res = cpu.fuse_ext; break;
+            case 0x0002: if(!cpu.is_tiny13a()) res = cpu.fuse_ext; break;
             case 0x0003: res = cpu.fuse_hi; break;
             default:
                 break;
@@ -632,6 +645,14 @@ uint32_t instr_lpm(atmega32u4_t& cpu, avr_instr_t i)
         }
     }
     cpu.gpr(i.dst) = res;
+    if(cpu.is_tiny13a() && cpu.spm_op == cpu.SPM_OP_BLB_SET && cpu.spm_en_cycles)
+    {
+        cpu.spm_op = cpu.SPM_OP_NONE;
+        cpu.spm_en_cycles = 0;
+        cpu.spm_busy = false;
+        cpu.data[0x57] = 0;
+        cpu.peripheral_queue.reschedule(UINT64_MAX, PQ_SPM);
+    }
     cpu.pc += 1;
     if(i.word == 1)
     {
@@ -1054,8 +1075,8 @@ uint32_t instr_bclr(atmega32u4_t& cpu, avr_instr_t i)
     return 1;
 }
 
-// On ATmega32U4 the bit instructions address a single bit, including in
-// write-one-to-clear flags and the write-one-to-toggle PIN registers.
+// AVR bit instructions address a single bit, including in write-one-to-clear
+// flags and the write-one-to-toggle PIN registers.
 // Ordinary register writes (OUT, STS, etc.) still use the full byte.
 template<bool merged>
 ARDENS_FORCEINLINE static void write_io_bit(atmega32u4_t& cpu, avr_instr_t i, bool set)
@@ -1065,10 +1086,17 @@ ARDENS_FORCEINLINE static void write_io_bit(atmega32u4_t& cpu, avr_instr_t i, bo
     // the shared AVR5 profiles. PINx is write-one-to-toggle and TIFR5 is
     // write-one-to-clear, so SBI/CBI must write only the selected bit just
     // like the other PINx/TIFR registers below (never read-modify-write).
-    if(cpu.is_2560() && (data_addr == reg::addr::PINA ||
-        data_addr == reg::addr::PING || data_addr == reg::addr::TIFR5))
+    if((cpu.is_tiny13a() && (data_addr == 0x36 || data_addr == 0x58 || data_addr == 0x5a)) ||
+       (cpu.is_2560() && (data_addr == reg::addr::PINA ||
+        data_addr == reg::addr::PING || data_addr == reg::addr::TIFR5)))
     {
         cpu.st_ior<merged>(i.dst, set ? i.src : 0);
+        return;
+    }
+    if(cpu.is_tiny13a() && (i.dst + 32 == 0x26 || i.dst + 32 == 0x28))
+    {
+        uint8_t x = cpu.ld_ior<merged>(i.dst);
+        cpu.st_ior<merged>(i.dst, set ? x | i.src : x & ~i.src);
         return;
     }
     switch(i.dst + 32)
@@ -1301,7 +1329,21 @@ uint32_t instr_ror(atmega32u4_t& cpu, avr_instr_t i)
 
 uint32_t instr_sleep(atmega32u4_t& cpu, avr_instr_t i)
 {
-    if(cpu.data[reg::addr::SMCR] & 0x1)
+    if(cpu.is_tiny13a())
+    {
+        if(cpu.data[0x55] & 0x20)
+        {
+            cpu.active = false; // SE in MCUCR.
+            if(((cpu.data[0x55] >> 3) & 3) >= 2 && cpu.tiny_adc_busy)
+            {
+                cpu.tiny_adc_busy = false;
+                cpu.tiny_adc_sampled = false;
+                cpu.data[0x26] &= ~0x40;
+                cpu.peripheral_queue.reschedule(UINT64_MAX, PQ_ADC);
+            }
+        }
+    }
+    else if(cpu.data[reg::addr::SMCR] & 0x1)
     {
         cpu.enter_sleep328p();
     }

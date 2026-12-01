@@ -363,6 +363,11 @@ void atmega32u4_t::decode()
         auto& decoded = decoded_prog[i];
         if(decoded.func == INSTR_JMP || decoded.func == INSTR_CALL)
             decoded.word &= pc_mask();
+        if(is_tiny13a() && (decoded.func == INSTR_JMP || decoded.func == INSTR_CALL ||
+            decoded.func == INSTR_MUL || decoded.func == INSTR_MULS ||
+            decoded.func == INSTR_MULSU || decoded.func == INSTR_FMUL ||
+            decoded.func == INSTR_FMULS || decoded.func == INSTR_FMULSU))
+            decoded.func = INSTR_UNKNOWN;
         if(!is_2560() && (decoded.func == INSTR_ELPM || decoded.func == INSTR_EIJMP ||
             decoded.func == INSTR_EICALL))
             decoded.func = INSTR_UNKNOWN;

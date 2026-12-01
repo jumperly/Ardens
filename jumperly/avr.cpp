@@ -31,6 +31,10 @@ constexpr Pin pins328p[] = {
     {addr::PINB,4},{addr::PINB,5},{addr::PINC,0},{addr::PINC,1},
     {addr::PINC,2},{addr::PINC,3},{addr::PINC,4},{addr::PINC,5},
 };
+// Jumperly GPIO numbering for the ATtiny13A package: PB0 through PB5.
+constexpr Pin pins13a[] = {
+    {0x36,0},{0x36,1},{0x36,2},{0x36,3},{0x36,4},{0x36,5},
+};
 // Arduino AVR core variants/mega/pins_arduino.h.
 constexpr Pin pins2560[] = {
     {0x2c,0},{0x2c,1},{0x2c,4},{0x2c,5},{0x32,5},{0x2c,3},{0x100,3},{0x100,4},
@@ -96,6 +100,12 @@ struct Avr {
         cpu.fuse_lo = 0xff;
         cpu.fuse_hi = cpu.is_32u4() ? 0xd9 : 0xdf; // Direct application reset.
         cpu.fuse_ext = cpu.is_32u4() ? 0xcb : 0xfd;
+        cpu.lock = 0xff;
+        if(cpu.is_tiny13a()) {
+            cpu.fuse_lo = 0x6a;
+            cpu.fuse_hi = 0xff;
+            cpu.fuse_ext = 0xff;
+        }
         cpu.prog.fill(0xff);
         cpu.reset();
         cpu.jumperly_owner = this;
@@ -111,8 +121,13 @@ struct Avr {
         cpu.jumperly_i2c = [](atmega32u4_t& c, uint32_t, uint32_t) {
             return static_cast<Avr*>(c.jumperly_owner)->take_result(I2C);
         };
-        cpu.jumperly_adc = [](atmega32u4_t& c, uint32_t, uint32_t) {
-            return uint16_t(static_cast<Avr*>(c.jumperly_owner)->take_result(ADC));
+        cpu.jumperly_adc = [](atmega32u4_t& c, uint32_t mux, uint32_t reference) {
+            auto& a = *static_cast<Avr*>(c.jumperly_owner);
+            if(c.is_tiny13a() && mux < 4 && a.analog_mv[mux] >= 0) {
+                const int32_t ref_mv = reference ? 1100 : 5000;
+                return uint16_t(std::clamp((a.analog_mv[mux] * 1023 + ref_mv / 2) / ref_mv, 0, 1023));
+            }
+            return uint16_t(a.take_result(ADC));
         };
         cpu.jumperly_gate = [](atmega32u4_t& c, pqueue_type type) {
             return static_cast<Avr*>(c.jumperly_owner)->gate(type);
@@ -124,6 +139,7 @@ struct Avr {
     }
     unsigned uart_port() const { return cpu.is_32u4() ? 1 : 0; }
     bool has_uart(unsigned port) const {
+        if(cpu.is_tiny13a()) return false;
         return cpu.is_2560() ? port < 4 : port == uart_port();
     }
     unsigned uart_base(unsigned port) const {
@@ -149,13 +165,17 @@ struct Avr {
         if(led > 1) return 0;
         return (cpu.data[ddr] & mask) && !(cpu.data[ddr + 1] & mask) ? 1u : 0u;
     }
-    unsigned pin_count() const { return cpu.is_2560() ? std::size(pins2560) : cpu.is_328p() ? std::size(pins328p) : std::size(pins); }
+    unsigned pin_count() const {
+        return cpu.is_tiny13a() ? std::size(pins13a) : cpu.is_2560() ? std::size(pins2560) :
+            cpu.is_328p() ? std::size(pins328p) : std::size(pins);
+    }
     Pin pin(unsigned gpio) const {
         if(gpio >= pin_count()) return {};
-        return cpu.is_2560() ? pins2560[gpio] : cpu.is_328p() ? pins328p[gpio] : pins[gpio];
+        return cpu.is_tiny13a() ? pins13a[gpio] : cpu.is_2560() ? pins2560[gpio] :
+            cpu.is_328p() ? pins328p[gpio] : pins[gpio];
     }
     unsigned pin_sync_count() const {
-        return cpu.is_2560() ? std::size(ports2560) : cpu.is_328p() ?
+        return cpu.is_tiny13a() ? 0 : cpu.is_2560() ? std::size(ports2560) : cpu.is_328p() ?
             std::size(ports328) : std::size(ports);
     }
     uint32_t pin_sync_reg(unsigned index) const {
@@ -233,6 +253,11 @@ struct Avr {
                 request(I2C, 3); break;
             default: break;
             }
+        } else if(type == PQ_ADC && cpu.is_tiny13a() && cpu.tiny_adc_busy &&
+            !(cpu.data[0x45] & 0x01) &&
+            !cpu.tiny_adc_sampled && ready != ADC) {
+            if(cpu.tiny_adc_mux >= analog_mv.size() || analog_mv[cpu.tiny_adc_mux] < 0)
+                request(ADC, cpu.tiny_adc_mux, (cpu.tiny_adc_admux >> 6) & 1);
         } else if(type == PQ_ADC && cpu.adc_busy && ready != ADC) {
             if(!cpu.adc328p_sampled)
                 request(ADC, cpu.adc_latched_mux, cpu.adc328p_admux >> 6);
@@ -261,6 +286,35 @@ struct Avr {
         cpu.advance_peripherals();
     }
     void reset_ports(bool notify_host = false) {
+        if(cpu.is_tiny13a()) {
+            ++spi_master_abort_epoch;
+            twi_host_detached = false;
+            cpu.jumperly_twi_host_detached = false;
+            i2c_active = false;
+            pending = ready = NONE;
+            cpu.jumperly_blocked = false;
+            cpu.data[0x36] = 0;
+            cpu.data[0x37] = 0;
+            cpu.data[0x38] = 0;
+            cpu.data[0x5d] = 0x9f;
+            cpu.timer0.ocA = cpu.timer0.ocB = false;
+            pin_sync_target.fill(0);
+            pin_sync_sample.fill(0);
+            pin_sync_due.fill(0);
+            pin_sync_pending.fill(false);
+            alt_sync_stage1.fill(0);
+            alt_sync_stage2.fill(0);
+            alt_sync_sample.fill(0);
+            alt_sync_input.fill(0);
+            alt_sync_last_cycle = cpu.cycle_count;
+            serial_pos = 0;
+            halted = false;
+            cpu.serial_bytes.clear();
+            usb_rx.clear();
+            refresh_tiny_inputs();
+            (void)notify_host;
+            return;
+        }
         ++spi_master_abort_epoch;
         twi_host_detached = false;
         cpu.jumperly_twi_host_detached = false;
@@ -358,6 +412,41 @@ struct Avr {
         serial_pos = 0;
         halted = false;
         if(stop_i2c) request(RESET);
+    }
+    void refresh_tiny_inputs() {
+        if(!cpu.is_tiny13a()) return;
+        const uint8_t ddr = cpu.data[0x37];
+        const uint8_t port = cpu.data[0x38];
+        uint8_t pinb = 0;
+        for(unsigned gpio = 0; gpio < 6; ++gpio) {
+            const uint8_t mask = uint8_t(1u << gpio);
+            const bool reset_pin = gpio == 5 && !cpu.RSTDISBL();
+            bool high = false;
+            if(reset_pin) high = inputs[gpio] != 0;
+            else if(ddr & mask) {
+                high = (port & mask) != 0;
+                if(gpio == 0 && ((cpu.data[0x4f] >> 6) & 3)) high = cpu.timer0.ocA;
+                if(gpio == 1 && ((cpu.data[0x4f] >> 4) & 3)) high = cpu.timer0.ocB;
+            }
+            else if(inputs[gpio] == 1) high = true;
+            else if(inputs[gpio] == 0) high = false;
+            else high = !(cpu.data[0x55] & 0x40) && (port & mask); // PUD disables all pull-ups.
+            if(high) pinb |= mask;
+        }
+
+        const uint8_t old = cpu.data[0x36];
+        cpu.data[0x36] = pinb;
+        uint8_t pcmsk = cpu.data[0x35];
+        if(!cpu.RSTDISBL()) pcmsk &= ~0x20;
+        if((old ^ pinb) & pcmsk) cpu.data[0x5a] |= 0x20;
+
+        const uint8_t sense = cpu.data[0x55] & 3;
+        const bool int0_changed = ((old ^ pinb) & 0x02) != 0;
+        if((sense == 0 && !(pinb & 0x02)) ||
+           (int0_changed && (sense == 1 ||
+            (sense == 2 && (old & 0x02) && !(pinb & 0x02)) ||
+            (sense == 3 && !(old & 0x02) && (pinb & 0x02)))))
+            cpu.data[0x5a] |= 0x40;
     }
     bool uart_power_reduced(unsigned port) const {
         if(port == 0) return (cpu.data[addr::PRR0] & 2) != 0;
@@ -501,6 +590,7 @@ struct Avr {
         return {};
     }
     uint32_t spi_slave_state() const {
+        if(cpu.is_tiny13a()) return 0;
         if(!spi_enabled() || (cpu.data[addr::SPCR] & 0x10) ||
             (cpu.sleep328p && cpu.sleep328p_mode != 0)) return 0;
         const uint8_t miso_bit = cpu.is_328p() ? 4 : 3;
@@ -513,6 +603,7 @@ struct Avr {
     // At the byte-start barrier, latch both shift registers. The incoming byte
     // stays invisible to SPDR until the byte-end barrier.
     int32_t spi_slave_begin(uint8_t wire) {
+        if(cpu.is_tiny13a()) return -1;
         auto state = spi_slave_state();
         if((state & 5) != 5 || cpu.spi_slave_busy) return -1;
         bool lsb = cpu.data[addr::SPCR] & 0x20;
@@ -522,6 +613,7 @@ struct Avr {
         return lsb ? reverse_bits(cpu.spi_slave_tx) : cpu.spi_slave_tx;
     }
     void spi_slave_complete() {
+        if(cpu.is_tiny13a()) return;
         if(!cpu.spi_slave_busy) return;
         cpu.spi_slave_busy = false;
         if((spi_slave_state() & 5) != 5) return;
@@ -539,6 +631,18 @@ struct Avr {
              gpio == (cpu.is_2560() ? 20u : cpu.is_328p() ? 18u : 2u));
     }
     uint32_t drive(unsigned gpio) const {
+        if(cpu.is_tiny13a()) {
+            if(gpio >= 6) return 0;
+            const uint8_t mask = uint8_t(1u << gpio);
+            if(gpio == 5 && !cpu.RSTDISBL()) return 3; // RESET input has a pull-up.
+            if(cpu.data[0x37] & mask) {
+                bool high = (cpu.data[0x38] & mask) != 0;
+                if(gpio == 0 && ((cpu.data[0x4f] >> 6) & 3)) high = cpu.timer0.ocA;
+                if(gpio == 1 && ((cpu.data[0x4f] >> 4) & 3)) high = cpu.timer0.ocB;
+                return high ? 2 : 1;
+            }
+            return (!(cpu.data[0x55] & 0x40) && (cpu.data[0x38] & mask)) ? 3 : 0;
+        }
         auto p = pin(gpio);
         if(!p.reg) return 0;
         auto mask = 1u << p.bit;
@@ -974,6 +1078,26 @@ struct Avr {
         return {clock / (divider * period), duty};
     }
     Pwm pwm(unsigned gpio) const {
+        if(cpu.is_tiny13a()) {
+            if(gpio > 1 || !(cpu.data[0x37] & (1u << gpio))) return {};
+            const uint8_t tccra = cpu.data[0x4f];
+            const uint8_t tccrb = cpu.data[0x53];
+            const uint8_t wgm = uint8_t((tccra & 3) | ((tccrb >> 1) & 4));
+            const uint8_t com = (tccra >> (gpio == 0 ? 6 : 4)) & 3;
+            const uint32_t divider = cpu.timer0.divider;
+            const uint32_t top = cpu.timer0.top;
+            if(!divider) return {};
+            const double clock = 9600000.0 / cpu.clock_divider();
+            const bool fast = wgm == 3 || wgm == 7;
+            const bool phase = wgm == 1 || wgm == 5;
+            if(com == 1 && gpio == 0 && (wgm == 0 || wgm == 2 || wgm == 7))
+                return {clock / (2.0 * divider * (fast ? top + 1.0 : phase ? 2.0 * top : top + 1.0)), 0.5};
+            if(com < 2 || (!fast && !phase)) return {};
+            const double compare = gpio == 0 ? cpu.data[0x56] : cpu.data[0x49];
+            const double duty = phase ? compare / top : (compare + 1.0) / (top + 1.0);
+            return {clock / (divider * (phase ? 2.0 * top : top + 1.0)),
+                std::clamp(com == 3 ? 1.0 - duty : duty, 0.0, 1.0)};
+        }
         if(twi_owns(gpio)) return {};
         if(cpu.is_2560()) return mega_pwm(gpio);
         if(cpu.is_328p() || gpio != 11) return pwm_channel(gpio);
@@ -1023,6 +1147,12 @@ struct Avr {
         return {std::max(a.frequency, c.frequency), duty};
     }
     std::array<Pwm,15> pwms() const {
+        if(cpu.is_tiny13a()) {
+            std::array<Pwm,15> result{};
+            result[0] = pwm(0);
+            result[1] = pwm(1);
+            return result;
+        }
         if(cpu.is_2560()) return {pwm(2),pwm(3),pwm(4),pwm(5),pwm(6),pwm(7),pwm(8),
             pwm(9),pwm(10),pwm(11),pwm(12),pwm(13),pwm(44),pwm(45),pwm(46)};
         return {pwm(3),pwm(5),pwm(6),pwm(9),pwm(10),pwm(11),pwm(13)};
@@ -1100,6 +1230,10 @@ struct Avr {
         }
     }
     void refresh_inputs() {
+        if(cpu.is_tiny13a()) {
+            refresh_tiny_inputs();
+            return;
+        }
         std::array<uint8_t,11> pin_targets{};
         for(unsigned gpio=0; gpio<pin_count(); ++gpio) {
             auto p = pin(gpio);
@@ -1284,13 +1418,37 @@ struct Avr {
         v[i] = cpu.data[addr::MCUCR] & 0x10;
         return v;
     }
+    uint32_t run_tiny13a(uint32_t budget) {
+        if(!cpu.RSTDISBL() && inputs[5] == 0) return 0;
+        if(!cpu.program_loaded || pending != NONE) return 0;
+        const uint64_t start = oscillator_cycles;
+        const auto before = outputs();
+        const auto pwm_before = pwms();
+        while(!halted && oscillator_cycles - start < budget) {
+            refresh_tiny_inputs();
+            const uint64_t previous = cpu.cycle_count;
+            const uint32_t divider = cpu.clock_divider();
+            cpu.advance_cycle();
+            const uint64_t elapsed = cpu.cycle_count - previous;
+            oscillator_cycles += elapsed * divider;
+            if(cpu.autobreaks.test(AB_UNKNOWN_INSTR) || cpu.autobreaks.test(AB_OOB_PC) ||
+               (elapsed == 0 && pending == NONE)) {
+                halted = true;
+                break;
+            }
+            if(pending != NONE || !cpu.advance_peripherals()) break;
+            refresh_tiny_inputs();
+            if(before != outputs() || pwm_before != pwms()) break;
+        }
+        return uint32_t(oscillator_cycles - start);
+    }
 };
 }
 
 extern "C" {
 Avr* avr_new() { return new Avr(); }
 Avr* avr_new_device(uint32_t device) {
-    if(device > uint32_t(avr_device_t::atmega2560)) return nullptr;
+    if(device > uint32_t(avr_device_t::attiny13a)) return nullptr;
     return new Avr(static_cast<avr_device_t>(device));
 }
 void avr_delete(Avr* a) { delete a; }
@@ -1338,13 +1496,40 @@ uint32_t avr_usb_host_write(Avr* a, uint32_t endpoint, uint8_t const* bytes, uin
 }
 double avr_cycles(Avr* a) { return double(a->oscillator_cycles); }
 double avr_instructions(Avr* a) { return double(a->cpu.jumperly_instructions); }
+uint32_t avr_program_size(Avr* a) { return uint32_t(a->cpu.program_size()); }
+uint32_t avr_data_size(Avr* a) { return uint32_t(a->cpu.data_size()); }
+uint32_t avr_eeprom_size(Avr* a) { return uint32_t(a->cpu.eeprom_size()); }
+uint32_t avr_fuse_low(Avr* a) { return a->cpu.fuse_lo; }
+uint32_t avr_fuse_high(Avr* a) { return a->cpu.fuse_hi; }
+uint32_t avr_signature_byte(Avr* a, uint32_t index) {
+    return index < 3 ? a->cpu.signature_byte(uint8_t(index)) : 0;
+}
+uint32_t avr_clock_divider(Avr* a) { return a->cpu.clock_divider(); }
+uint32_t avr_clock_hz(Avr* a) {
+    return (a->cpu.is_tiny13a() ? 9600000u : 16000000u) / a->cpu.clock_divider();
+}
+uint32_t avr_data_address_valid(Avr* a, uint32_t address) {
+    return address <= 0xffff && a->cpu.data_address_valid(uint16_t(address)) ? 1u : 0u;
+}
+uint32_t avr_data_read(Avr* a, uint32_t address) {
+    return address <= 0xffff ? a->cpu.ld(uint16_t(address)) : 0;
+}
 uint32_t avr_gpio_state(Avr* a, uint32_t gpio) { return a->drive(gpio); }
 uint32_t avr_board_led_level(Avr* a, uint32_t led) { return a->board_led_level(led); }
 double avr_pwm_freq(Avr* a, uint32_t gpio) { return a->pwm(gpio).frequency; }
 double avr_pwm_duty(Avr* a, uint32_t gpio) { return a->pwm(gpio).duty; }
 void avr_gpio_input(Avr* a, uint32_t gpio, uint32_t level) {
     if(gpio < a->pin_count() && level <= 2) {
+        const uint8_t previous = a->inputs[gpio];
         a->inputs[gpio] = uint8_t(level);
+        if(a->cpu.is_tiny13a()) {
+            if(gpio == 5 && !a->cpu.RSTDISBL() && level == 0 && previous != 0) {
+                a->cpu.data[0x54] |= reg::bit::MCUSR::EXTRF;
+                a->cpu.soft_reset(false);
+            }
+            a->refresh_tiny_inputs();
+            return;
+        }
         if(gpio == a->spi_ss() && level != 0)
             a->cpu.spi_slave_busy = false;
     }
@@ -1356,35 +1541,41 @@ void avr_spi_slave_cancel(Avr* a) { a->cpu.spi_slave_busy = false; }
 uint32_t avr_spi_master_abort_epoch(Avr* a) { return a->spi_master_abort_epoch; }
 uint32_t avr_twi_slave_claims(Avr* a, uint32_t address, uint32_t read) {
     auto& c = a->cpu;
+    if(c.is_tiny13a()) return 0;
     // TWI address match is an asynchronous wake source in all 328P sleep modes.
     // Leave the vector-48 wake filtering to check_328p_interrupts().
     if(!c.program_loaded || address > 0x7f || (address == 0 && read)) return 0;
     if(c.twi_mode == c.TWI_MODE_MASTER_RX || c.twi_mode == c.TWI_MODE_MASTER_TX) return 0;
     return c.twi_slave_can_address(uint8_t(address), address == 0) ? 1u : 0u;
 }
-uint32_t avr_twi_slave_ready(Avr* a) { return a->cpu.twi_slave_ready() ? 1u : 0u; }
+uint32_t avr_twi_slave_ready(Avr* a) { return !a->cpu.is_tiny13a() && a->cpu.twi_slave_ready() ? 1u : 0u; }
 uint32_t avr_twi_slave_address(Avr* a, uint32_t address, uint32_t read) {
+    if(a->cpu.is_tiny13a()) return 0;
     return a->cpu.twi_slave_address(uint8_t(address), read != 0, address == 0) ? 1u : 0u;
 }
 uint32_t avr_twi_slave_write(Avr* a, uint32_t byte) {
+    if(a->cpu.is_tiny13a()) return 0;
     if(!(a->cpu.data[addr::TWCR] & 4) || (a->cpu.data[addr::PRR0] & 0x80)) return 0;
     return a->cpu.twi_slave_write(uint8_t(byte)) ? 1u : 0u;
 }
 uint32_t avr_twi_slave_read(Avr* a, uint32_t master_ack) {
+    if(a->cpu.is_tiny13a()) return 0;
     return a->cpu.twi_slave_read(master_ack != 0);
 }
-void avr_twi_slave_stop(Avr* a) { a->cpu.twi_slave_stop(); }
-uint32_t avr_twi_host_detach(Avr* a) { return a->detach_twi_host() ? 1u : 0u; }
-uint32_t avr_twi_host_pending(Avr* a) { return a->twi_host_valid() ? 1u : 0u; }
+void avr_twi_slave_stop(Avr* a) { if(!a->cpu.is_tiny13a()) a->cpu.twi_slave_stop(); }
+uint32_t avr_twi_host_detach(Avr* a) { return !a->cpu.is_tiny13a() && a->detach_twi_host() ? 1u : 0u; }
+uint32_t avr_twi_host_pending(Avr* a) { return !a->cpu.is_tiny13a() && a->twi_host_valid() ? 1u : 0u; }
 uint32_t avr_twi_host_complete(Avr* a, uint32_t value) {
+    if(a->cpu.is_tiny13a()) return 0;
     return a->complete_twi_host(value) ? 1u : 0u;
 }
 void avr_twi_host_abort(Avr* a) {
+    if(a->cpu.is_tiny13a()) return;
     a->twi_host_detached = false;
     a->cpu.jumperly_twi_host_detached = false;
 }
 void avr_analog_input(Avr* a, uint32_t channel, int32_t millivolts) {
-    if(channel < a->analog_mv.size())
+    if(channel < (a->cpu.is_tiny13a() ? 4u : a->analog_mv.size()))
         a->analog_mv[channel] = std::clamp(millivolts, -1, 20000);
 }
 int avr_uart_take(Avr* a, uint32_t port) {
@@ -1426,6 +1617,7 @@ uint32_t avr_uart_baud(Avr* a) {
 }
 uint32_t avr_run(Avr* a, uint32_t budget) {
     auto& c = a->cpu;
+    if(c.is_tiny13a()) return a->run_tiny13a(budget);
     auto start = a->oscillator_cycles;
     if(!c.program_loaded || a->pending != Avr::NONE) return 0;
     auto before = a->outputs();

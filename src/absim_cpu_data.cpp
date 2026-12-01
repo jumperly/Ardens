@@ -50,4 +50,18 @@ std::array<int_vector_info_t, 43> const INT_VECTOR_INFO =
     { "TIMER4_FPF", "Timer/Counter4 Fault Protection Interrupt" },
 } };
 
+std::array<int_vector_info_t, 10> const TINY13A_INT_VECTOR_INFO =
+{ {
+    { "RESET", "Reset Vector" },
+    { "INT0", "External Interrupt Request 0" },
+    { "PCINT0", "Pin Change Interrupt Request 0" },
+    { "TIMER0_OVF", "Timer/Counter0 Overflow" },
+    { "EE_READY", "EEPROM Ready" },
+    { "ANALOG_COMP", "Analog Comparator" },
+    { "TIMER0_COMPA", "Timer/Counter0 Compare Match A" },
+    { "TIMER0_COMPB", "Timer/Counter0 Compare Match B" },
+    { "WDT", "Watchdog Time-out Interrupt" },
+    { "ADC", "ADC Conversion Complete" },
+} };
+
 } // namespace absim

@@ -14,14 +14,27 @@ constexpr float HIGHLIGHT_DURATION = 2.f;
 // defined in window_data_space
 void hover_data_space(uint16_t addr);
 
+static absim::int_vector_info_t const* prog_vector_info(uint32_t addr)
+{
+    if(app.emulator->core_state.cpu.is_tiny13a())
+    {
+        const std::size_t index = addr / 2u;
+        if(index < absim::TINY13A_INT_VECTOR_INFO.size())
+            return &absim::TINY13A_INT_VECTOR_INFO[index];
+    }
+    else
+    {
+        const std::size_t index = addr / 4u;
+        if(index < absim::INT_VECTOR_INFO.size())
+            return &absim::INT_VECTOR_INFO[index];
+    }
+    return nullptr;
+}
+
 static std::string prog_addr_name(uint32_t addr)
 {
-    if(addr / 4u < absim::INT_VECTOR_INFO.size())
-    {
-        auto const& info = absim::INT_VECTOR_INFO[addr / 4];
-        if(info.name)
-            return info.name;
-    }
+    if(auto const* info = prog_vector_info(addr); info && info->name)
+        return info->name;
     auto const* sym = app.emulator->symbol_for_prog_addr(addr);
     if(sym)
     {
@@ -283,18 +296,14 @@ static void prog_addr_source_line(uint32_t addr)
 static void prog_addr_tooltip(uint32_t addr)
 {
     using namespace ImGui;
-    if(addr / 4u < absim::INT_VECTOR_INFO.size())
+    if(auto const* info = prog_vector_info(addr); info && info->name && info->desc)
     {
-        auto const& info = absim::INT_VECTOR_INFO[addr / 4];
-        if(info.name && info.desc)
-        {
-            BeginTooltip();
-            TextUnformatted(info.name);
-            Separator();
-            TextUnformatted(info.desc);
-            EndTooltip();
-            return;
-        }
+        BeginTooltip();
+        TextUnformatted(info->name);
+        Separator();
+        TextUnformatted(info->desc);
+        EndTooltip();
+        return;
     }
     auto name = prog_addr_name(addr);
     if(!name.empty())
