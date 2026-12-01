@@ -464,10 +464,28 @@ struct Avr {
         unsigned channel = 0; // 1=A, 2=B, 3=D; zero means no Timer4 mux.
         bool complementary = false;
     };
+    bool timer4_pwm6() const {
+        return !cpu.is_328p() && !cpu.is_2560() &&
+            (cpu.data[addr::TCCR4A] & 0x02) && (cpu.data[addr::TCCR4D] & 0x02);
+    }
     Timer4Output timer4_output(unsigned gpio) const {
         if(cpu.is_328p()) return {};
         const uint8_t a = cpu.data[addr::TCCR4A];
         const uint8_t c = cpu.data[addr::TCCR4C];
+        if(timer4_pwm6()) {
+            // ATmega16U4/32U4 7766J, section 15.8.4 and table 15-4:
+            // all six pins use OCW4A, but each pair has its own COM enable
+            // and each pin has an independent, immediate OC4OE override.
+            const uint8_t oe = cpu.data[addr::TCCR4E];
+            if(!(a & 0xc0)) return {};
+            if(gpio == 5  && (oe & 0x01)) return {1, true};
+            if(gpio == 13 && (oe & 0x02)) return {1, false};
+            if(gpio == 9  && (a & 0x30) && (oe & 0x04)) return {2, true};
+            if(gpio == 10 && (a & 0x30) && (oe & 0x08)) return {2, false};
+            if(gpio == 12 && (c & 0x0c) && (oe & 0x10)) return {3, true};
+            if(gpio == 6  && (c & 0x0c) && (oe & 0x20)) return {3, false};
+            return {};
+        }
         if(gpio == 13 && (a & 0xc0)) return {1, false}; // PC7 / OC4A.
         if(gpio == 5 && (a & 0xc0) == 0x40 && (a & 0x02)) return {1, true}; // PC6.
         if(gpio == 10 && (a & 0x30)) return {2, false}; // PB6 / OC4B.
@@ -593,7 +611,7 @@ struct Avr {
         const Timer4Output timer4 = timer4_output(gpio);
         if(timer4.channel != 0) {
             if(cpu.data[addr::PRR1] & 0x10) return -1;
-            if(timer4.channel == 1) {
+            if(timer4_pwm6() || timer4.channel == 1) {
                 control = addr::TCCR4A;
                 shift = 6;
                 level = cpu.timer4.ocA;
@@ -654,14 +672,14 @@ struct Avr {
         if(!com) return -1;
         if(timer4.channel != 0) {
             if(timer4.complementary) {
-                if(!pwmMode || com != 1) return -1;
+                if(!pwmMode || (com != 1 && !timer4_pwm6())) return -1;
                 level = !level;
             } else if(pwmMode && com == 1) {
                 // Timer4 COM=01 in PWM mode connects the primary and
                 // complementary outputs; it is not the toggle mode used by
                 // the ordinary AVR timers.
             }
-            if(pwmMode && com == 1 && (cpu.data[addr::TCCR4B] & 0x80))
+            if(pwmMode && (com == 1 || timer4_pwm6()) && (cpu.data[addr::TCCR4B] & 0x80))
                 level = !level;
         } else if(pwmMode && com == 1) {
             bool toggle = shift == 6 &&
@@ -831,7 +849,7 @@ struct Avr {
             if(cpu.data[addr::PRR1] & 0x10) return {};
             auto& t = cpu.timer4;
             divider = t.divider; top = t.top; phase = t.phase_correct; fast = !phase;
-            if(timer4.channel == 1) {
+            if(timer4_pwm6() || timer4.channel == 1) {
                 if(!(cpu.data[addr::TCCR4A] & 0x02)) return {};
                 compare = t.ocrNa;
                 com = (cpu.data[addr::TCCR4A] >> 6) & 3;
@@ -845,7 +863,7 @@ struct Avr {
                 com = (cpu.data[addr::TCCR4C] >> 2) & 3;
             }
             compare_value = t.enhc ? double(compare) / 2.0 : double(compare);
-            if(timer4.complementary && com != 1) return {};
+            if(timer4.complementary && com != 1 && !timer4_pwm6()) return {};
             if(cpu.pll_num12) clock *= cpu.pll_num12 * cpu.clock_divider() / 12.0;
         } else if(gpio == 11 && oc1c) {
             if(cpu.data[addr::PRR0] & 8) return {};
@@ -919,7 +937,7 @@ struct Avr {
             (phase ? double(compare) / top : (compare + 1.0) / (top + 1.0));
         duty = std::min(duty, 1.0);
         if(com == 3) duty = 1 - duty;
-        if(timer4.channel != 0 && com == 1) {
+        if(timer4.channel != 0 && (com == 1 || timer4_pwm6())) {
             if(timer4.complementary) duty = 1 - duty;
             if(cpu.data[addr::TCCR4B] & 0x80) duty = 1 - duty;
         }
