@@ -374,7 +374,6 @@ void atmega32u4_t::soft_reset(bool power_on)
     timer4 = {};
     xmem_extra_cycles = 0;
     xmem_last_address = 0;
-    xmem_last_data = 0;
     timer_sync = {};
 
     if(!is_2560())

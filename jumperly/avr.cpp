@@ -1,4 +1,5 @@
 #include "absim_atmega32u4.hpp"
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
@@ -649,7 +650,11 @@ struct Avr {
         // Only idle/boundary bus levels are visible through this instruction-level ABI.
         // ALE/RD/WR pulses within the instruction require a phased electrical bus.
         if(cpu.xmem_enabled()) {
-            if(p.reg == 0x20) return 0; // AD7:0 released between transactions
+            // AD7:0 are released between transactions; PORTAn still selects the
+            // pull-up (DS40002211A Table 13-4/13-5: PUOV = ~(WR|ADA) & PORTAn & ~PUD).
+            // The XMBK keeper level is not exported to the electrical engine.
+            if(p.reg == 0x20)
+                return (cpu.data[0x22] & mask) && !(cpu.data[addr::MCUCR] & 0x10) ? 3 : 0;
             if(p.reg == 0x26 && ((cpu.xmem_address_mask() >> 8) & mask))
                 return (cpu.xmem_last_address & (mask << 8)) ? 2 : 1;
             if(p.reg == 0x32 && p.bit <= 2) return p.bit == 2 ? 1 : 2;
@@ -1461,12 +1466,17 @@ int avr_load(Avr* a, const uint8_t* data, uint32_t len) {
     a->cpu.soft_reset(true);
     a->cpu.data[addr::MCUSR] |= reg::bit::MCUSR::PORF;
     a->reset_ports();
+    // The attached SRAM shares the board supply: a new image is a power-on.
+    std::fill(a->xmem_sram.begin(), a->xmem_sram.end(), uint8_t(0));
     return 1;
 }
 void avr_reset(Avr* a, uint32_t power_on) {
     a->cpu.soft_reset(power_on != 0);
     a->cpu.data[addr::MCUSR] |= power_on ? reg::bit::MCUSR::PORF : reg::bit::MCUSR::EXTRF;
     a->reset_ports();
+    // External SRAM is powered from the board 5 V rail: it keeps its contents
+    // over a warm reset and is cleared like internal SRAM after power loss.
+    if(power_on) std::fill(a->xmem_sram.begin(), a->xmem_sram.end(), uint8_t(0));
 }
 void avr_usb_vbus(Avr* a, uint32_t connected, uint32_t signal_transition) {
     if(!a->cpu.is_32u4()) return;

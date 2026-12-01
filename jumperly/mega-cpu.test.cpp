@@ -168,9 +168,11 @@ int main()
             assert(c.xmem_extra_cycles == 1 + waits);
         }
     }
+    // DS40002211A Table 9-4: XMM releases PC7 first, all of Port C at 0b111.
+    constexpr uint16_t table_9_4[8] = {0xffff, 0x7fff, 0x3fff, 0x1fff, 0x0fff, 0x07ff, 0x03ff, 0x00ff};
     for(unsigned xmm = 0; xmm <= 7; ++xmm) {
         c.st(0x75, uint8_t(xmm));
-        const uint16_t expected_mask = xmm == 7 ? 0x00ff : uint16_t(0xffffu >> xmm);
+        const uint16_t expected_mask = table_9_4[xmm];
         assert(c.xmem_address_mask() == expected_mask);
         c.data[0x27] = 0xff;
         c.data[0x28] = 0xff;
@@ -192,13 +194,15 @@ int main()
     assert(c.sp() == 0x2200 && c.xmem_extra_cycles == 1);
     assert(c.pop() == 0x6d && c.sp() == 0x2201 && c.xmem_extra_cycles == 2);
 
-    // XMBK holds the last value driven on AD7:0 when no memory device responds.
+    // XMBK holds the last value driven on AD7:0 when no memory device responds:
+    // a read cycle drives the low address byte first (Figure 9-3), not old data.
     c.xmem_access = nullptr;
     c.st(0x75, 0x80);
-    c.st(0x2200, 0x00);
-    assert(c.ld(0x2200) == 0x00);
+    c.st(0x2234, 0x5a);
+    assert(c.ld(0x2234) == 0x34);
+    assert(c.ld(0x2377) == 0x77);
     c.st(0x75, 0x00);
-    assert(c.ld(0x2200) == 0xff);
+    assert(c.ld(0x2234) == 0xff);
     c.soft_reset();
     c.st(0x5b, 0xff); // RAMPZ[1:0]
     c.st(0x5c, 0xff); // EIND[0]

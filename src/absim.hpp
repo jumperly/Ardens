@@ -535,7 +535,6 @@ struct atmega32u4_t
     int (*xmem_access)(atmega32u4_t&, uint16_t, bool, uint8_t) = nullptr;
     unsigned xmem_extra_cycles = 0;
     uint16_t xmem_last_address = 0;
-    uint8_t xmem_last_data = 0;
     bool xmem_enabled() const { return is_2560() && (data[0x74] & 0x80); }
     uint16_t xmem_address_mask() const {
         unsigned n = data[0x75] & 7;
@@ -560,9 +559,12 @@ struct atmega32u4_t
         xmem_extra_cycles += 1 + waits;
         xmem_last_address = xmem_bus_address(ptr);
         int result = xmem_access ? xmem_access(*this, xmem_last_address, write, value) : -1;
-        if(write) xmem_last_data = value;
-        else if(result >= 0) xmem_last_data = uint8_t(result);
-        return result >= 0 ? uint8_t(result) : (data[0x75] & 0x80 ? xmem_last_data : 0xff);
+        if(result >= 0) return uint8_t(result);
+        // No device answers. Every read cycle starts with the AVR driving the low
+        // address byte on AD7:0 before releasing it (DS40002211A Figure 9-3,
+        // Tables 13-4/13-5), so the XMBK bus keeper holds that byte (9.4.2).
+        // Without the keeper the floating bus is approximated as 0xFF.
+        return (data[0x75] & 0x80) ? uint8_t(xmem_last_address) : 0xff;
     }
 
     inline uint8_t& gpr(uint8_t n)
