@@ -520,9 +520,9 @@ struct atmega32u4_t
             if(st_handlers[ptr])
                 return st_handlers[ptr](*this, ptr, x);
         }
-        // RAMPZ is present on ATmega32U4 and ATmega2560. Both implement
-        // only bits 1:0; keep reserved bits zero on the 32U4 as well.
-        if(ptr == 0x5b && !is_328p()) x &= 3; // RAMPZ
+        // ATmega32U4 implements RAMPZ0 only (iom32u4.h); ATmega2560
+        // implements RAMPZ1:0 for its 256 KiB Flash. Reserved bits read zero.
+        if(ptr == 0x5b && !is_328p()) x &= is_2560() ? 3 : 1; // RAMPZ
         if(is_2560())
         {
             if(ptr == 0x5c) x &= 1; // EIND

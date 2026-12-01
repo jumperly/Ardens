@@ -460,6 +460,22 @@ struct Avr {
         return (cpu.data[addr::SPCR] & 0x40) &&
             !(cpu.data[addr::PRR0] & reg::bit::PRR0::PRSPI);
     }
+    struct Timer4Output {
+        unsigned channel = 0; // 1=A, 2=B, 3=D; zero means no Timer4 mux.
+        bool complementary = false;
+    };
+    Timer4Output timer4_output(unsigned gpio) const {
+        if(cpu.is_328p()) return {};
+        const uint8_t a = cpu.data[addr::TCCR4A];
+        const uint8_t c = cpu.data[addr::TCCR4C];
+        if(gpio == 13 && (a & 0xc0)) return {1, false}; // PC7 / OC4A.
+        if(gpio == 5 && (a & 0xc0) == 0x40 && (a & 0x02)) return {1, true}; // PC6.
+        if(gpio == 10 && (a & 0x30)) return {2, false}; // PB6 / OC4B.
+        if(gpio == 9 && (a & 0x30) == 0x10 && (a & 0x01)) return {2, true}; // PB5.
+        if(gpio == 6 && (c & 0x0c)) return {3, false}; // PD7 / OC4D.
+        if(gpio == 12 && (c & 0x0c) == 0x04 && (c & 0x01)) return {3, true}; // PD6.
+        return {};
+    }
     uint32_t spi_slave_state() const {
         if(!spi_enabled() || (cpu.data[addr::SPCR] & 0x10) ||
             (cpu.sleep328p && cpu.sleep328p_mode != 0)) return 0;
@@ -544,14 +560,14 @@ struct Avr {
         }
         return high && !(cpu.data[addr::MCUCR] & 0x10) ? 3 : 0;
     }
-    bool timer_pwm_clock_running(unsigned gpio) const {
+    bool timer_pwm_clock_running(unsigned gpio, bool timer4 = false) const {
         if(cpu.data[addr::GTCCR] & 0x80) return false;
         if(!cpu.is_328p()) {
             if(cpu.sleep328p && cpu.sleep328p_mode != 0) return false;
+            if(timer4)
+                return !(cpu.data[addr::PRR1] & 0x10) && cpu.timer4.divider != 0;
             if(gpio == 3 || gpio == 11)
                 return !(cpu.data[addr::PRR0] & 0x20) && cpu.timer0.divider != 0;
-            if(gpio == 6 || gpio == 13)
-                return !(cpu.data[addr::PRR1] & 0x10) && cpu.timer4.divider != 0;
             if(gpio == 9 || gpio == 10)
                 return !(cpu.data[addr::PRR0] & 8) && cpu.timer1.divider != 0;
             if(gpio == 5)
@@ -574,25 +590,39 @@ struct Avr {
         unsigned control = 0, shift = 0;
         unsigned wgm = 0;
         bool level = false, pwmMode = false;
+        const Timer4Output timer4 = timer4_output(gpio);
+        if(timer4.channel != 0) {
+            if(cpu.data[addr::PRR1] & 0x10) return -1;
+            if(timer4.channel == 1) {
+                control = addr::TCCR4A;
+                shift = 6;
+                level = cpu.timer4.ocA;
+                pwmMode = (cpu.data[control] & 0x02) != 0;
+            } else if(timer4.channel == 2) {
+                control = addr::TCCR4A;
+                shift = 4;
+                level = cpu.timer4.ocB;
+                pwmMode = (cpu.data[control] & 0x01) != 0;
+            } else {
+                control = addr::TCCR4C;
+                shift = 2;
+                level = cpu.timer4.ocD;
+                pwmMode = (cpu.data[control] & 0x01) != 0;
+            }
+            wgm = cpu.data[addr::TCCR4D] & 3;
+        }
         if(!cpu.is_328p()) {
             auto const* t8 = &cpu.timer0;
             auto const* t16 = &cpu.timer1;
-            if(gpio == 6 || gpio == 13) {
-                if(cpu.data[addr::PRR1] & 0x10) return -1;
-                bool const a = gpio == 13;
-                control = a ? addr::TCCR4A : addr::TCCR4C;
-                shift = a ? 6 : 2;
-                level = a ? cpu.timer4.ocA : cpu.timer4.ocD;
-                pwmMode = (cpu.data[control] & (a ? 2 : 1)) != 0;
-            }
-            if(gpio == 3 || (gpio == 11 && !oc1c)) {
+            if(timer4.channel == 0 && (gpio == 3 || (gpio == 11 && !oc1c))) {
                 control = addr::TCCR0A;
                 shift = gpio == 11 ? 6 : 4;
                 level = gpio == 11 ? t8->ocA : t8->ocB;
                 pwmMode = t8->phase_correct || t8->fast_pwm;
                 wgm = (cpu.data[addr::TCCR0A] & 3) | ((cpu.data[addr::TCCR0B] >> 1) & 4);
             }
-            if(gpio == 5 || gpio == 9 || gpio == 10 || (gpio == 11 && oc1c)) {
+            if(timer4.channel == 0 && (gpio == 5 || gpio == 9 || gpio == 10 ||
+                (gpio == 11 && oc1c))) {
                 t16 = gpio == 5 ? &cpu.timer3 : &cpu.timer1;
                 control = gpio == 5 ? addr::TCCR3A : addr::TCCR1A;
                 shift = gpio == 10 ? 4 : gpio == 11 ? 2 : 6;
@@ -622,14 +652,25 @@ struct Avr {
         } else return -1;
         unsigned com = (cpu.data[control] >> shift) & 3;
         if(!com) return -1;
-        if(pwmMode && com == 1) {
+        if(timer4.channel != 0) {
+            if(timer4.complementary) {
+                if(!pwmMode || com != 1) return -1;
+                level = !level;
+            } else if(pwmMode && com == 1) {
+                // Timer4 COM=01 in PWM mode connects the primary and
+                // complementary outputs; it is not the toggle mode used by
+                // the ordinary AVR timers.
+            }
+            if(pwmMode && com == 1 && (cpu.data[addr::TCCR4B] & 0x80))
+                level = !level;
+        } else if(pwmMode && com == 1) {
             bool toggle = shift == 6 &&
                 (control == addr::TCCR1A || control == addr::TCCR3A ?
                 (wgm == 9 || wgm == 11 || wgm == 14 || wgm == 15) : (wgm == 5 || wgm == 7));
             if(!toggle) return -1;
         }
         return (include_pwm || !pwmMode ||
-            !timer_pwm_clock_running(oc1c ? 9 : gpio)) ? int(level) : -1;
+            !timer_pwm_clock_running(oc1c ? 9 : gpio, timer4.channel != 0)) ? int(level) : -1;
     }
     // Mega PWM channels from Arduino AVR variants/mega/pins_arduino.h and
     // Microchip DS40002211A alternate pin functions. D13 shares OC0A/OC1C.
@@ -758,9 +799,12 @@ struct Avr {
         if(spi_enabled() && cpu.is_328p() && gpio == 11) return {};
         if(cpu.is_328p() && !timer_pwm_clock_running(gpio)) return {};
         if(!cpu.is_328p() && cpu.sleep328p && cpu.sleep328p_mode != 0) return {};
-        if(!cpu.is_328p() && !timer_pwm_clock_running(oc1c ? 9 : gpio)) return {};
+        const Timer4Output timer4 = timer4_output(gpio);
+        if(!cpu.is_328p() && !timer_pwm_clock_running(oc1c ? 9 : gpio,
+            timer4.channel != 0)) return {};
         if(drive(gpio) == 0 || drive(gpio) == 3) return {};
         uint32_t divider = 0, top = 0, compare = 0, com = 0;
+        double compare_value = 0;
         bool phase = false, fast = false;
         double clock = 16000000.0 / cpu.clock_divider();
         if(cpu.is_328p()) {
@@ -783,6 +827,26 @@ struct Avr {
                 compare = gpio == 11 ? t.ocrNa : t.ocrNb;
                 com = (cpu.data[addr::TCCR2A] >> (gpio == 11 ? 6 : 4)) & 3;
             }
+        } else if(timer4.channel != 0) {
+            if(cpu.data[addr::PRR1] & 0x10) return {};
+            auto& t = cpu.timer4;
+            divider = t.divider; top = t.top; phase = t.phase_correct; fast = !phase;
+            if(timer4.channel == 1) {
+                if(!(cpu.data[addr::TCCR4A] & 0x02)) return {};
+                compare = t.ocrNa;
+                com = (cpu.data[addr::TCCR4A] >> 6) & 3;
+            } else if(timer4.channel == 2) {
+                if(!(cpu.data[addr::TCCR4A] & 0x01)) return {};
+                compare = t.ocrNb;
+                com = (cpu.data[addr::TCCR4A] >> 4) & 3;
+            } else {
+                if(!(cpu.data[addr::TCCR4C] & 0x01)) return {};
+                compare = t.ocrNd;
+                com = (cpu.data[addr::TCCR4C] >> 2) & 3;
+            }
+            compare_value = t.enhc ? double(compare) / 2.0 : double(compare);
+            if(timer4.complementary && com != 1) return {};
+            if(cpu.pll_num12) clock *= cpu.pll_num12 * cpu.clock_divider() / 12.0;
         } else if(gpio == 11 && oc1c) {
             if(cpu.data[addr::PRR0] & 8) return {};
             auto& t = cpu.timer1;
@@ -847,11 +911,19 @@ struct Avr {
             if((wgm == 9 || wgm == 11) && phase && top)
                 return {clock / (4.0 * divider * top), 0.5};
         }
-        if(!divider || !top || com < 2 || (!fast && !phase)) return {};
+        if(!divider || !top || (com < 2 && !(timer4.channel != 0 && com == 1)) ||
+            (!fast && !phase)) return {};
         double period = phase ? 2.0 * top : top + 1.0;
-        double duty = phase ? double(compare) / top : (compare + 1.0) / (top + 1.0);
+        double duty = timer4.channel != 0 ?
+            (phase ? compare_value / top : compare_value / (top + 1.0)) :
+            (phase ? double(compare) / top : (compare + 1.0) / (top + 1.0));
         duty = std::min(duty, 1.0);
-        return {clock / (divider * period), com == 3 ? 1 - duty : duty};
+        if(com == 3) duty = 1 - duty;
+        if(timer4.channel != 0 && com == 1) {
+            if(timer4.complementary) duty = 1 - duty;
+            if(cpu.data[addr::TCCR4B] & 0x80) duty = 1 - duty;
+        }
+        return {clock / (divider * period), duty};
     }
     Pwm pwm(unsigned gpio) const {
         if(cpu.is_2560()) return mega_pwm(gpio);

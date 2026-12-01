@@ -1371,46 +1371,6 @@ ARDENS_FORCEINLINE static bool timer4_running(atmega32u4_t const& cpu)
         cpu.timer4.divider != 0;
 }
 
-ARDENS_FORCEINLINE static void set_portc(atmega32u4_t& cpu, bool c6, bool c7)
-{
-    uint8_t c = 0;
-    if(c6) c |= reg::bit::PINC::PINC6;
-    if(c7) c |= reg::bit::PINC::PINC7;
-    uint8_t m = cpu.data[reg::addr::DDRC];
-    c &= m;
-    uint8_t t = cpu.data[reg::addr::PINC];
-    t &= ~m;
-    t |= c;
-    cpu.update_sound();
-    cpu.data[reg::addr::PINC] = t;
-}
-
-ARDENS_FORCEINLINE static void set_portc6(atmega32u4_t& cpu, bool c6)
-{
-    uint8_t c = 0;
-    if(c6) c |= reg::bit::PINC::PINC6;
-    if(!(cpu.data[reg::addr::DDRC] & reg::bit::DDRC::DDC6)) return;
-    c &= reg::bit::PINC::PINC6;
-    uint8_t t = cpu.data[reg::addr::PINC];
-    t &= ~reg::bit::PINC::PINC6;
-    t |= c;
-    cpu.update_sound();
-    cpu.data[reg::addr::PINC] = t;
-}
-
-ARDENS_FORCEINLINE static void set_portc7(atmega32u4_t& cpu, bool c7)
-{
-    uint8_t c = 0;
-    if(c7) c |= reg::bit::PINC::PINC7;
-    if(!(cpu.data[reg::addr::DDRC] & reg::bit::DDRC::DDC7)) return;
-    c &= reg::bit::PINC::PINC7;
-    uint8_t t = cpu.data[reg::addr::PINC];
-    t &= ~reg::bit::PINC::PINC7;
-    t |= c;
-    cpu.update_sound();
-    cpu.data[reg::addr::PINC] = t;
-}
-
 static void timer4_refresh_config(atmega32u4_t& cpu, bool force_active)
 {
     auto& timer = cpu.timer4;
@@ -1566,6 +1526,19 @@ static void timer4_tick_compare_blocked(atmega32u4_t& cpu, uint8_t& tifr)
     uint32_t ocrNb = timer.enhc ? timer.ocrNb / 2 : timer.ocrNb;
     uint32_t ocrNd = timer.enhc ? timer.ocrNd / 2 : timer.ocrNd;
 
+    auto apply_bottom = [&]() {
+        unsigned a = cpu.data[reg::addr::TCCR4A];
+        unsigned c = cpu.data[reg::addr::TCCR4C];
+        if(a & reg::bit::TCCR4A::PWM4A)
+            pwm_bottom_latch(timer.ocA, ((a >> 6) & 3) == 1 ? 2 : (a >> 6) & 3);
+        if(a & reg::bit::TCCR4A::PWM4B)
+            pwm_bottom_latch(timer.ocB, ((a >> 4) & 3) == 1 ? 2 : (a >> 4) & 3);
+        if(c & reg::bit::TCCR4C::PWM4D)
+            pwm_bottom_latch(timer.ocD, ((c >> 2) & 3) == 1 ? 2 : (c >> 2) & 3);
+    };
+
+    if(tcnt == 0 && !timer.count_down) apply_bottom();
+
     if(timer.count_down)
     {
         if(tcnt != 0)
@@ -1581,9 +1554,6 @@ static void timer4_tick_compare_blocked(atmega32u4_t& cpu, uint8_t& tifr)
             tifr |= reg::bit::TIFR4::TOV4, tcnt = 0;
         if(timer.update_ocrN_at_top)
             timer10_update_ocrN(cpu, timer, timer.update_ocrN_at_top_mask);
-        if(timer.com4a == 1) set_portc(cpu, true, false);
-        if(timer.com4a == 2) set_portc7(cpu, true);
-        if(timer.com4a == 3) set_portc7(cpu, false);
     }
     else if(tcnt > timer.top)
     {
@@ -1594,6 +1564,8 @@ static void timer4_tick_compare_blocked(atmega32u4_t& cpu, uint8_t& tifr)
     {
         ++tcnt;
     }
+
+    if(tcnt == 0 && !timer.count_down) apply_bottom();
 
     timer.tcnt = tcnt & 0x07ff;
 }
@@ -1616,8 +1588,6 @@ static void timer4_advance_ticks(atmega32u4_t& cpu, uint64_t ticks)
     uint32_t ocrNb = timer.enhc ? timer.ocrNb / 2 : timer.ocrNb;
     uint32_t ocrNd = timer.enhc ? timer.ocrNd / 2 : timer.ocrNd;
     uint32_t top = timer.top;
-    uint32_t com4a = timer.com4a;
-
     while(ticks > 0)
     {
         if(tcnt == ocrNa) tifr |= reg::bit::TIFR4::OCF4A;
@@ -1651,9 +1621,6 @@ static void timer4_advance_ticks(atmega32u4_t& cpu, uint64_t ticks)
                 ocrNb = timer.enhc ? timer.ocrNb / 2 : timer.ocrNb;
                 ocrNd = timer.enhc ? timer.ocrNd / 2 : timer.ocrNd;
             }
-            if(com4a == 1) set_portc(cpu, true, false);
-            if(com4a == 2) set_portc7(cpu, true);
-            if(com4a == 3) set_portc7(cpu, false);
         }
         else if(tcnt > top)
         {
@@ -1677,33 +1644,33 @@ static void timer4_advance_ticks(atmega32u4_t& cpu, uint64_t ticks)
         {
             unsigned com = (cpu.data[reg::addr::TCCR4A] >> 6) & 3;
             if(cpu.data[reg::addr::TCCR4A] & reg::bit::TCCR4A::PWM4A)
-                pwm_compare_latch(timer.ocA, com, count_down);
+                pwm_compare_latch(timer.ocA, com == 1 ? 2 : com, count_down);
             else apply_compare_latch(timer.ocA, com);
-            if(com4a == 1) set_portc(cpu, false, true);
-            if(com4a == 2) set_portc7(cpu, false);
-            if(com4a == 3) set_portc7(cpu, true);
         }
         if(tcnt == ocrNb)
         {
             unsigned com = (cpu.data[reg::addr::TCCR4A] >> 4) & 3;
             if(cpu.data[reg::addr::TCCR4A] & reg::bit::TCCR4A::PWM4B)
-                pwm_compare_latch(timer.ocB, com, count_down);
+                pwm_compare_latch(timer.ocB, com == 1 ? 2 : com, count_down);
             else apply_compare_latch(timer.ocB, com);
         }
         if(tcnt == ocrNd)
         {
             unsigned com = (cpu.data[reg::addr::TCCR4C] >> 2) & 3;
             if(cpu.data[reg::addr::TCCR4C] & reg::bit::TCCR4C::PWM4D)
-                pwm_compare_latch(timer.ocD, com, count_down);
+                pwm_compare_latch(timer.ocD, com == 1 ? 2 : com, count_down);
             else apply_compare_latch(timer.ocD, com);
         }
         if(tcnt == 0 && !count_down)
         {
             unsigned a = cpu.data[reg::addr::TCCR4A];
             unsigned c = cpu.data[reg::addr::TCCR4C];
-            if(a & reg::bit::TCCR4A::PWM4A) pwm_bottom_latch(timer.ocA, a >> 6);
-            if(a & reg::bit::TCCR4A::PWM4B) pwm_bottom_latch(timer.ocB, (a >> 4) & 3);
-            if(c & reg::bit::TCCR4C::PWM4D) pwm_bottom_latch(timer.ocD, (c >> 2) & 3);
+            if(a & reg::bit::TCCR4A::PWM4A)
+                pwm_bottom_latch(timer.ocA, ((a >> 6) & 3) == 1 ? 2 : (a >> 6) & 3);
+            if(a & reg::bit::TCCR4A::PWM4B)
+                pwm_bottom_latch(timer.ocB, ((a >> 4) & 3) == 1 ? 2 : (a >> 4) & 3);
+            if(c & reg::bit::TCCR4C::PWM4D)
+                pwm_bottom_latch(timer.ocD, ((c >> 2) & 3) == 1 ? 2 : (c >> 2) & 3);
         }
     }
 
