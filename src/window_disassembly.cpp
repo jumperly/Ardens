@@ -14,7 +14,7 @@ constexpr float HIGHLIGHT_DURATION = 2.f;
 // defined in window_data_space
 void hover_data_space(uint16_t addr);
 
-static std::string prog_addr_name(uint16_t addr)
+static std::string prog_addr_name(uint32_t addr)
 {
     if(addr / 4u < absim::INT_VECTOR_INFO.size())
     {
@@ -60,7 +60,7 @@ static absim::disassembled_instr_t const& dis_instr(int row)
     return DUMMY;
 }
 
-static char const* get_prog_addr_source_line(uint16_t addr)
+static char const* get_prog_addr_source_line(uint32_t addr)
 {
     if(!app.emulator->program_state.elf)
         return nullptr;
@@ -79,7 +79,7 @@ static char const* get_prog_addr_source_line(uint16_t addr)
 }
 
 static std::string disassembly_arg_str(
-    uint16_t addr,
+    uint32_t addr,
     absim::disassembled_instr_arg_t const& a,
     bool diffable = false)
 {
@@ -222,14 +222,14 @@ static void register_tooltip(int reg, bool pointer = false)
     EndTooltip();
 }
 
-static int find_index_of_addr(uint16_t addr)
+static int find_index_of_addr(uint32_t addr)
 {
     return app.emulator->program_state.elf ?
         (int)app.emulator->program_state.elf->addr_to_disassembled_index(addr) :
         (int)app.emulator->core_state.cpu.addr_to_disassembled_index(addr);
 }
 
-static void prog_addr_symbol_line(uint16_t addr)
+static void prog_addr_symbol_line(uint32_t addr)
 {
     using namespace ImGui;
     if(!app.emulator->program_state.elf)
@@ -243,7 +243,7 @@ static void prog_addr_symbol_line(uint16_t addr)
     PopStyleColor();
 }
 
-static void prog_addr_source_line(uint16_t addr)
+static void prog_addr_source_line(uint32_t addr)
 {
     using namespace ImGui;
     if(!app.emulator->program_state.elf)
@@ -280,7 +280,7 @@ static void prog_addr_source_line(uint16_t addr)
     }
 }
 
-static void prog_addr_tooltip(uint16_t addr)
+static void prog_addr_tooltip(uint32_t addr)
 {
     using namespace ImGui;
     if(addr / 4u < absim::INT_VECTOR_INFO.size())
@@ -308,7 +308,7 @@ static void prog_addr_tooltip(uint16_t addr)
     //EndTooltip();
 }
 
-static void disassembly_prog_addr(uint16_t addr, int& do_scroll)
+static void disassembly_prog_addr(uint32_t addr, int& do_scroll)
 {
     using namespace ImGui;
     auto name = prog_addr_name(addr);
@@ -327,7 +327,7 @@ static void disassembly_prog_addr(uint16_t addr, int& do_scroll)
     if(!name.empty())
         TextUnformatted(name.c_str());
     else
-        Text("0x%04x", addr);
+        Text("0x%06x", addr);
     PopStyleColor();
     if(IsItemClicked())
     {
@@ -512,7 +512,7 @@ static void profiler_count(absim::disassembled_instr_t const& d)
         Text("%8.4f%%", f);
 }
 
-static char jump_buf[5];
+static char jump_buf[8];
 
 static int hex_value(char c)
 {
@@ -537,7 +537,7 @@ void window_disassembly(bool& open)
         TextUnformatted("Jump: 0x");
         SameLine(0.f, 0.f);
         SetNextItemWidth(
-            CalcTextSize("FFFF").x +
+            CalcTextSize("FFFFFF").x +
             GetStyle().FramePadding.x * 2);
         if(InputText(
             "##jump",
@@ -580,7 +580,7 @@ void window_disassembly(bool& open)
             SetNextItemWidth(GetContentRegionAvail().x);
             if(BeginCombo("##symboljump", "Jump to function...", ImGuiComboFlags_HeightLarge))
             {
-                for(uint16_t addr : app.emulator->program_state.elf->text_symbols_sorted)
+                for(uint32_t addr : app.emulator->program_state.elf->text_symbols_sorted)
                 {
                     auto const& sym = app.emulator->program_state.elf->text_symbols[addr];
                     if(sym.object || sym.weak || sym.notype) continue;
@@ -636,7 +636,7 @@ void window_disassembly(bool& open)
                         prog_addr_symbol_line(d.addr);
                         continue;
                     }
-                    uint16_t instr_index = d.addr / 2;
+                    uint32_t instr_index = d.addr / 2;
                     if(d.addr == scroll_highlight_addr && scroll_highlight_time >= 0.f)
                     {
                         float f = scroll_highlight_time / HIGHLIGHT_DURATION;
@@ -656,14 +656,14 @@ void window_disassembly(bool& open)
                             IM_COL32(65, 0, 0, 255) :
                             IM_COL32(50, 0, 0, 255);
                         auto const& h = app.emulator->profiler_state.hotspots[app.profiler_selected_hotspot];
-                        uint16_t instr_begin = app.emulator->core_state.cpu.disassembled_prog[h.begin].addr / 2;
-                        uint16_t instr_end = app.emulator->core_state.cpu.disassembled_prog[h.end].addr / 2;
+                        uint32_t instr_begin = app.emulator->core_state.cpu.disassembled_prog[h.begin].addr / 2;
+                        uint32_t instr_end = app.emulator->core_state.cpu.disassembled_prog[h.end].addr / 2;
                         if(instr_index >= instr_begin && instr_index <= instr_end)
                             TableSetBgColor(ImGuiTableBgTarget_RowBg0, color);
                     }
                     auto bp_pos = GetCursorScreenPos();
                     draw_breakpoint(i, bp_pos);
-                    TextDisabled("   0x%04x", d.addr);
+                    TextDisabled("   0x%06x", d.addr);
                     if(IsItemHovered())
                     {
                         SetMouseCursor(ImGuiMouseCursor_Hand);
@@ -742,7 +742,7 @@ void window_disassembly(bool& open)
             auto* draw = GetWindowDrawList();
             auto const cp = GetCursorScreenPos();
 
-            uint32_t last_addr = show_full_range ? 0x7fff : app.emulator->core_state.cpu.last_addr;
+            uint32_t last_addr = show_full_range ? uint32_t(app.emulator->core_state.cpu.program_size() - 1) : app.emulator->core_state.cpu.last_addr;
             float iend = size.y / float(last_addr + 1);
             size_t index = 0;
             auto const mp = GetMousePos();

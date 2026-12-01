@@ -109,7 +109,7 @@ bool write_profile_json(absim::arduboy_t& emulator, char const* filename)
     bool first = true;
     for(auto const& h : profile.hotspots_symbol)
     {
-        uint16_t const address = emulator.core_state.cpu.disassembled_prog[h.begin].addr;
+        uint32_t const address = emulator.core_state.cpu.disassembled_prog[h.begin].addr;
         auto const* sym = emulator.symbol_for_prog_addr(address);
         if(!sym) continue;
         if(!first) std::fputc(',', file);

@@ -840,7 +840,7 @@ atmega32u4_t* local_i2c_transaction_bridge_t::local_cpu(uint8_t endpoint) const
 }
 
 static elf_data_symbol_t const* symbol_for_addr_helper(
-    elf_data_t::map_type const& syms, uint16_t addr)
+    elf_data_t::map_type const& syms, uint32_t addr)
 {
     for(auto const& kv : syms)
     {
@@ -853,7 +853,7 @@ static elf_data_symbol_t const* symbol_for_addr_helper(
     return nullptr;
 }
 
-elf_data_symbol_t const* arduboy_t::symbol_for_prog_addr(uint16_t addr)
+elf_data_symbol_t const* arduboy_t::symbol_for_prog_addr(uint32_t addr)
 {
     if(!program_state.elf) return nullptr;
     return symbol_for_addr_helper(program_state.elf->text_symbols, addr);
@@ -867,8 +867,9 @@ elf_data_symbol_t const* arduboy_t::symbol_for_data_addr(uint16_t addr)
 
 void arduboy_t::profiler_reset()
 {
-    memset(&profiler_state.counts, 0, sizeof(profiler_state.counts));
-    memset(&profiler_state.hotspots, 0, sizeof(profiler_state.hotspots));
+    const size_t instr_count = core_state.cpu.program_size() / 2;
+    profiler_state.counts.assign(instr_count, 0);
+    profiler_state.hotspots.assign(instr_count, {});
     profiler_state.hotspots_symbol.clear();
     profiler_state.num_hotspots = 0;
     profiler_state.total = 0;
@@ -896,8 +897,8 @@ void arduboy_t::profiler_build_hotspots()
             if(sym.notype) continue;
             if(sym.object) continue;
             hotspot_t h;
-            h.begin = (uint16_t)core_state.cpu.addr_to_disassembled_index(sym.addr);
-            h.end = (uint16_t)core_state.cpu.addr_to_disassembled_index(sym.addr + sym.size - 1);
+            h.begin = uint32_t(core_state.cpu.addr_to_disassembled_index(sym.addr));
+            h.end = uint32_t(core_state.cpu.addr_to_disassembled_index(sym.addr + sym.size - 1));
             h.count = 0;
             for(uint32_t i = sym.addr / 2; i < (sym.addr + sym.size) / 2u; ++i)
             {
@@ -918,7 +919,7 @@ void arduboy_t::profiler_build_hotspots()
     // WARNING: extremely messy hacky heuristics here
     //
 
-    std::bitset<NUM_INSTRS> starts;
+    std::bitset<atmega32u4_t::MAX_PROG_SIZE_BYTES / 2> starts;
     starts.set(core_state.cpu.num_instrs - 1);
 
     // set starts at beginning of each func symbol
@@ -1032,7 +1033,7 @@ void arduboy_t::profiler_build_hotspots()
             h.count = 0;
             for(int32_t i = h.begin; i <= h.end; ++i)
             {
-                uint16_t addr = core_state.cpu.disassembled_prog[i].addr;
+                uint32_t addr = core_state.cpu.disassembled_prog[i].addr;
                 h.count += profiler_state.counts[addr / 2];
             }
             if(h.count == 0) --profiler_state.num_hotspots;
@@ -1043,7 +1044,7 @@ void arduboy_t::profiler_build_hotspots()
             // trim low-counts from beginning
             for(int32_t i = h.begin; i <= h.end; ++i)
             {
-                uint16_t addr = core_state.cpu.disassembled_prog[i].addr;
+                uint32_t addr = core_state.cpu.disassembled_prog[i].addr;
                 uint64_t c = h.count * LOW_COUNT_NUM / LOW_COUNT_DENOM;
                 if(profiler_state.counts[addr / 2] <= c)
                 {
@@ -1057,7 +1058,7 @@ void arduboy_t::profiler_build_hotspots()
             // trim low-counts from end
             for(int32_t i = h.end; i >= h.begin; --i)
             {
-                uint16_t addr = core_state.cpu.disassembled_prog[i].addr;
+                uint32_t addr = core_state.cpu.disassembled_prog[i].addr;
                 uint64_t c = h.count * LOW_COUNT_NUM / LOW_COUNT_DENOM;
                 if(profiler_state.counts[addr / 2] <= c)
                 {
@@ -1072,7 +1073,7 @@ void arduboy_t::profiler_build_hotspots()
             constexpr int N = 4;
             for(int32_t ns, n = 0, i = h.begin; i <= h.end; ++i)
             {
-                uint16_t addr = core_state.cpu.disassembled_prog[i].addr;
+                uint32_t addr = core_state.cpu.disassembled_prog[i].addr;
                 if(profiler_state.counts[addr / 2] == 0)
                     ++n;
                 else if(n >= N)
@@ -1083,7 +1084,7 @@ void arduboy_t::profiler_build_hotspots()
                     hn.count = 0;
                     for(int32_t j = hn.begin; j <= hn.end; ++j)
                     {
-                        uint16_t hnaddr = core_state.cpu.disassembled_prog[j].addr;
+                        uint32_t hnaddr = core_state.cpu.disassembled_prog[j].addr;
                         hn.count += profiler_state.counts[hnaddr / 2];
                     }
                     h.count -= hn.count;
@@ -1391,7 +1392,7 @@ void arduboy_t::update_history()
 struct pc_hist_t
 {
     uint64_t cycle;
-    uint16_t pc;
+    uint32_t pc;
     uint16_t stack_depth;
     uint8_t pinb;
     uint8_t pine;
@@ -1499,7 +1500,7 @@ void arduboy_t::travel_back_to_cycle(uint64_t cycle)
 
 void arduboy_t::travel_back_single_instr(uint64_t min_cycle)
 {
-    uint16_t tpc = core_state.cpu.pc;
+    uint32_t tpc = core_state.cpu.pc;
     travel_back_cond(*this, [=](pc_hist_t const& p) {
         return p.pc != tpc;
     }, min_cycle);
@@ -1507,7 +1508,7 @@ void arduboy_t::travel_back_single_instr(uint64_t min_cycle)
 
 void arduboy_t::travel_back_single_instr_over(uint64_t min_cycle)
 {
-    uint16_t tpc = core_state.cpu.pc;
+    uint32_t tpc = core_state.cpu.pc;
     uint16_t tsd = core_state.cpu.num_stack_frames;
     travel_back_cond(*this, [=](pc_hist_t const& p) {
         return p.pc != tpc && p.stack_depth == tsd;

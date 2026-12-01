@@ -11,7 +11,7 @@ static MemoryEditor memed;
 static ImU32 bgcolor_func(ImU8 const* data, size_t off, void* user)
 {
     (void)user;
-    if(auto const* sym = app.emulator->symbol_for_prog_addr((uint16_t)off))
+    if(auto const* sym = app.emulator->symbol_for_prog_addr(uint32_t(off)))
     {
         if(sym->object)
         {
@@ -25,10 +25,10 @@ static void hover_func(ImU8 const* data, size_t off)
 {
     (void)data;
     using namespace ImGui;
-    auto const* sym = app.emulator->symbol_for_prog_addr((uint16_t)off);
+    auto const* sym = app.emulator->symbol_for_prog_addr(uint32_t(off));
     BeginTooltip();
     if(sym)
-        symbol_tooltip((uint16_t)off, *sym, true);
+        symbol_tooltip(uint32_t(off), *sym, true);
     else
         Text("0x%04x", (unsigned)off);
     EndTooltip();

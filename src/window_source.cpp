@@ -87,7 +87,7 @@ void window_source(bool& open)
     using namespace ImGui;
     if(!open) return;
 
-    static uint16_t prev_pc = -1;
+    static uint32_t prev_pc = UINT32_MAX;
 
     SetNextWindowSize({ 400 * app.pixel_ratio, 400 * app.pixel_ratio }, ImGuiCond_FirstUseEver);
     if(Begin("Source##SourceWindow", &open)

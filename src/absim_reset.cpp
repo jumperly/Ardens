@@ -153,6 +153,8 @@ void atmega32u4_t::reset()
     for(int i = reg::addr::OCR4A; i <= reg::addr::OCR4D; ++i)
         st_handlers[i] = timer4_handle_st_ocrN;
 
+    if(is_32u4()) st_handlers[reg::addr::DT4] = timer4_handle_st_regs;
+
     // TIMSK4
     st_handlers[reg::addr::TIMSK4] = timer4_handle_st_regs;
 
@@ -299,6 +301,9 @@ void atmega32u4_t::soft_reset(bool power_on)
     timer4mega = {};
     timer5 = {};
     timer4 = {};
+    xmem_extra_cycles = 0;
+    xmem_last_address = 0;
+    xmem_last_data = 0;
     timer_sync = {};
 
     if(!is_2560())
@@ -460,7 +465,8 @@ void atmega32u4_t::soft_reset(bool power_on)
     if(!is_32u4())
         peripheral_queue.schedule(watchdog_next_cycle, PQ_WATCHDOG);
     if(keep_eeprom_write)
-        peripheral_queue.schedule(cycle_count + eeprom_program_cycles, PQ_EEPROM);
+        peripheral_queue.schedule(cycle_count +
+            (eeprom_program_cycles + clock_divider() - 1) / clock_divider(), PQ_EEPROM);
     if(jumperly_reset)
         jumperly_reset(*this);
 }

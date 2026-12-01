@@ -24,7 +24,7 @@ static void window_call_stack_contents()
         //for(auto addr : call_stack)
         for(int i = (int)app.emulator->core_state.cpu.num_stack_frames; i >= 0; --i)
         {
-            uint16_t addr = (i < (int)app.emulator->core_state.cpu.num_stack_frames) ?
+            uint32_t addr = (i < (int)app.emulator->core_state.cpu.num_stack_frames) ?
                 app.emulator->core_state.cpu.stack_frames[i].pc * 2 :
                 app.emulator->core_state.cpu.pc * 2;
             if(addr >= app.emulator->core_state.cpu.last_addr) break;

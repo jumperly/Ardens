@@ -14,6 +14,7 @@
 #include <limits>
 
 #include "absim_strstream.hpp"
+#include "absim_elf_image.hpp"
 
 #ifndef ARDENS_NO_ARDUBOY_FILE
 #include <yyjson/yyjson.h>
@@ -50,7 +51,7 @@ static bool icompare(std::string const& a, std::string const& b)
     return ta < tb;
 }
 
-size_t elf_data_t::addr_to_disassembled_index(uint16_t addr)
+size_t elf_data_t::addr_to_disassembled_index(uint32_t addr)
 {
     disassembled_instr_t temp;
     temp.addr = addr;
@@ -163,7 +164,7 @@ static std::string read_hex_record(std::istream& f, hex_record_t& record)
     return "";
 }
 
-static void find_stack_check_data(atmega32u4_t& cpu, uint16_t n)
+static void find_stack_check_data(atmega32u4_t& cpu, uint32_t n)
 {
     if(n + 11u >= cpu.decoded_prog.size()) return;
     uint8_t first_reg;
@@ -196,7 +197,7 @@ static void find_stack_check_data(atmega32u4_t& cpu, uint16_t n)
     cpu.stack_check = std::max(cpu.stack_check, val);
 }
 
-static void find_stack_check_bss(atmega32u4_t& cpu, uint16_t n)
+static void find_stack_check_bss(atmega32u4_t& cpu, uint32_t n)
 {
     if(n + 8u >= cpu.decoded_prog.size()) return;
     uint8_t first_reg;
@@ -227,9 +228,9 @@ static void find_stack_check_bss(atmega32u4_t& cpu, uint16_t n)
 static void find_stack_check(atmega32u4_t& cpu)
 {
     cpu.decode();
-    cpu.stack_check = 0x100;
+    cpu.stack_check = uint32_t(cpu.sram_start());
 
-    uint16_t reset_instr = 0;
+    uint32_t reset_instr = 0;
 
     {
         auto const& i = cpu.decoded_prog[0];
@@ -241,7 +242,7 @@ static void find_stack_check(atmega32u4_t& cpu)
             return;
     }
 
-    for(uint16_t n = reset_instr; n < reset_instr + 32; ++n)
+    for(uint32_t n = reset_instr; n < reset_instr + 32; ++n)
     {
         if(n >= cpu.decoded_prog.size())
             return;
@@ -255,7 +256,8 @@ static std::string load_hex(arduboy_t& a, std::istream& f, bool bootloader = fal
     auto& cpu = a.core_state.cpu;
     if(!bootloader)
     {
-        memset(&cpu.prog, 0, atmega32u4_t::PROGRAM_FLASH_BYTES);
+        std::fill_n(cpu.prog.begin(), cpu.is_2560() ? cpu.program_size() : atmega32u4_t::PROGRAM_FLASH_BYTES, uint8_t(0));
+        cpu.last_addr = 0;
         memset(&cpu.decoded_prog, 0, sizeof(cpu.decoded_prog));
         memset(&cpu.disassembled_prog, 0, sizeof(cpu.disassembled_prog));
         memset(&cpu.eeprom, 0xff, sizeof(cpu.eeprom));
@@ -286,10 +288,10 @@ static std::string load_hex(arduboy_t& a, std::istream& f, bool bootloader = fal
                 if(addr >= 0x800000)
                     continue;
                 uint32_t write_addr = addr + (uint32_t)i;
-                if(write_addr >= cpu.prog.size())
+                if(write_addr >= cpu.program_size())
                     return "Too many instructions!";
-                if(!bootloader && write_addr > cpu.last_addr)
-                    cpu.last_addr = (uint16_t)write_addr;
+                if(!bootloader && write_addr + 1 > cpu.last_addr)
+                    cpu.last_addr = write_addr + 1;
                 cpu.prog[write_addr] = record.data[i];
             }
         }
@@ -370,7 +372,7 @@ static void try_insert_symbol(elf_data_t::map_type& m, elf_data_symbol_t& sym)
 }
 
 static void add_file_to_elf(elf_data_t& elf,
-    uint16_t addr, std::string const& filename, int line)
+    uint32_t addr, std::string const& filename, int line)
 {
     if(elf.source_lines.count(addr) != 0) return;
     if(elf.source_file_names.count(filename) == 0)
@@ -569,16 +571,16 @@ static void load_elf_debug(
             llvm::DILineInfoSpecifier::FileLineInfoKind::AbsoluteFilePath,
             source_file))
             continue;
-        add_file_to_elf(elf, (uint16_t)a, source_file, (int)it->Line - 1);
+        add_file_to_elf(elf, uint32_t(a), source_file, (int)it->Line - 1);
     }
 
     // create intermixed asm with source/symbols
     {
         auto& v = elf.asm_with_source;
-        for(uint16_t i = 0; i < cpu.num_instrs; ++i)
+        for(uint32_t i = 0; i < cpu.num_instrs; ++i)
         {
             auto const& di = cpu.disassembled_prog[i];
-            uint16_t addr = di.addr;
+            uint32_t addr = di.addr;
             disassembled_instr_t instr;
 
             if(di.type == disassembled_instr_t::OBJECT)
@@ -709,26 +711,33 @@ static std::string load_elf(arduboy_t& a, std::istream& f, std::string const& fn
         return "ELF: machine not EM_AVR";
 
     constexpr uint32_t ram_offset = 0x800000;
+    auto image_error = avr_elf_flash_image(elf.fdata.data(), elf.fdata.size(),
+        cpu.prog.data(), cpu.program_size(), cpu.last_addr);
+    if(!image_error.empty()) return image_error;
 
     object::SectionRef sec_data;
     object::SectionRef sec_bss;
     object::SectionRef sec_text;
+    object::SectionRef sec_noinit;
+    uint32_t noinit_end = 0;
 
     for(auto const& section : obj->sections())
     {
         auto name = defval(section.getName());
-        auto data = defval(section.getContents());
         auto addr = section.getAddress();
         auto size = section.getSize();
-        if(!name.data() || !data.data()) continue;
+        if(!name.data()) continue;
+        if(name == ".data" || name == ".bss" || name == ".noinit") {
+            if(addr < ram_offset || addr - ram_offset > cpu.data_size() ||
+                size > cpu.data_size() - (addr - ram_offset))
+                return "ELF: SRAM section outside device memory";
+        }
 
         if(name == ".text")
         {
             sec_text = section;
-            if(size > cpu.prog.size())
-                return "ELF: Section .text too large";
-            memcpy(cpu.prog.data(), data.data(), array_bytes(data));
-            cpu.last_addr = (uint16_t)size;
+            if(addr > cpu.program_size() || size > cpu.program_size() - addr)
+                return "ELF: Section .text outside program flash";
             found_text = true;
         }
 
@@ -746,28 +755,22 @@ static std::string load_elf(arduboy_t& a, std::istream& f, std::string const& fn
             elf.bss_end = uint16_t(elf.bss_begin + size);
         }
 
+        if(name == ".noinit") {
+            sec_noinit = section;
+            noinit_end = uint32_t(addr - ram_offset + size);
+        }
+
     }
 
-    cpu.stack_check = 0x100;
+    cpu.stack_check = uint32_t(cpu.sram_start());
     if(sec_bss.getObject())
         cpu.stack_check = std::max<uint32_t>(cpu.stack_check, elf.bss_end);
     if(sec_data.getObject())
         cpu.stack_check = std::max<uint32_t>(cpu.stack_check, elf.data_end);
 
+    cpu.stack_check = std::max(cpu.stack_check, noinit_end);
     if(!found_text)
         return "ELF: No .text section";
-
-    // copy data
-    if(sec_data.getObject())
-    {
-        auto size = sec_data.getSize();
-        auto data = defval(sec_data.getContents());
-        if(cpu.last_addr + size > cpu.prog.size())
-            return "ELF: text+data too large";
-        if(size > 0)
-            memcpy(&cpu.prog[cpu.last_addr], data.data(), size);
-        cpu.last_addr += (uint16_t)size;
-    }
 
     cpu.decode();
 
@@ -783,7 +786,7 @@ static std::string load_elf(arduboy_t& a, std::istream& f, std::string const& fn
         auto size = symbol.getSize();
         if(!name.data())
             continue;
-        if(*sec != sec_text && *sec != sec_data && *sec != sec_bss)
+        if(*sec != sec_text && *sec != sec_data && *sec != sec_bss && *sec != sec_noinit)
             continue;
 
         switch(type)
@@ -800,13 +803,14 @@ static std::string load_elf(arduboy_t& a, std::istream& f, std::string const& fn
         if(!is_text)
         {
             addr -= ram_offset;
-            if(addr >= 2560) continue;
+            if(addr >= cpu.data_size()) continue;
         }
 
         elf_data_symbol_t sym;
         sym.name = demangle(name.data());
-        sym.addr = (uint16_t)addr;
-        sym.size = (uint16_t)size;
+        if(addr > UINT32_MAX || size > UINT32_MAX) continue;
+        sym.addr = uint32_t(addr);
+        sym.size = uint32_t(size);
         sym.color_index = 0;
         sym.global = (flags & object::SymbolRef::Flags::SF_Global) != 0;
         sym.weak   = (flags & object::SymbolRef::Flags::SF_Weak) != 0;
@@ -836,7 +840,7 @@ static std::string load_elf(arduboy_t& a, std::istream& f, std::string const& fn
     for(auto const& kv : elf.data_symbols)
         elf.data_symbols_sorted_size.push_back(kv.first);
     std::sort(elf.text_symbols_sorted.begin(), elf.text_symbols_sorted.end(),
-        [&](uint16_t a, uint16_t b) { return icompare(elf.text_symbols[a].name, elf.text_symbols[b].name); });
+        [&](uint32_t a, uint32_t b) { return icompare(elf.text_symbols[a].name, elf.text_symbols[b].name); });
     std::sort(elf.data_symbols_sorted.begin(), elf.data_symbols_sorted.end(),
         [&](uint16_t a, uint16_t b) { return icompare(elf.data_symbols[a].name, elf.data_symbols[b].name); });
     std::sort(elf.data_symbols_sorted_size.begin(), elf.data_symbols_sorted_size.end(),
@@ -849,9 +853,10 @@ static std::string load_elf(arduboy_t& a, std::istream& f, std::string const& fn
         if(!sym.object) continue;
         auto addr = sym.addr;
         auto addr_end = addr + sym.size;
-        while(addr < addr_end)
+        while(addr < addr_end && addr < cpu.program_size())
         {
             auto i = cpu.addr_to_disassembled_index(addr & ~1);
+            if(i >= cpu.num_instrs_total) break;
             cpu.disassembled_prog[i].type = disassembled_instr_t::OBJECT;
             cpu.disassembled_prog[i].obj_bytes = (
                 instr_is_two_words(cpu.decoded_prog[addr / 2]) ? 4 : 2);

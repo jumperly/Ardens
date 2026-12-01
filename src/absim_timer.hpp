@@ -1681,6 +1681,44 @@ static void timer4_advance_ticks(atmega32u4_t& cpu, uint64_t ticks)
     set_timer_flags(cpu, reg::addr::TIFR4, tifr);
 }
 
+// Complementary outputs are driven by a separate CK/PCK-clocked
+// dead-time generator, not by adjusting the averaged PWM duty.
+bool atmega32u4_t::timer4_deadtime_enabled(unsigned channel) const
+{
+    if(!is_32u4() || channel >= 3) return false;
+    auto a = data[reg::addr::TCCR4A], c = data[reg::addr::TCCR4C];
+    if((a & 2) && (data[reg::addr::TCCR4D] & 2))
+        // PWM6 routes the shared OCW4A waveform to all enabled pairs for
+        // every nonzero COM mode; COM=01 is required only in normal PWM.
+        return (a & 0xc0) && (channel == 0 || (channel == 1 ? a & 0x30 : c & 0x0c));
+    if(channel == 0) return (a & 0xc2) == 0x42;
+    if(channel == 1) return (a & 0x31) == 0x11;
+    return (c & 0x0d) == 0x05;
+}
+static void timer4_deadtime_update(atmega32u4_t& cpu, bool tick)
+{
+    auto& t = cpu.timer4;
+    bool pwm6 = (cpu.data[reg::addr::TCCR4A] & 2) && (cpu.data[reg::addr::TCCR4D] & 2);
+    const bool raw[] = {t.ocA, pwm6 ? t.ocA : t.ocB, pwm6 ? t.ocA : t.ocD};
+    const uint32_t prescale = 1u << ((cpu.data[reg::addr::TCCR4B] >> 4) & 3);
+    const uint8_t dt = cpu.data[reg::addr::DT4];
+    for(unsigned i=0; i<3; ++i) {
+        auto& p = t.dead_pairs[i];
+        if(!cpu.timer4_deadtime_enabled(i)) { p = {}; continue; }
+        if(!p.active || p.raw != raw[i]) {
+            p.active = true; p.raw = raw[i];
+            p.primary = p.complement = false;
+            // DTPS divides the already-prescaled Timer4 clock (CK/PCK).
+            // Even DT4=0 has the documented one-dead-time-clock minimum.
+            const uint32_t dead_ticks = std::max(1u, uint32_t(raw[i] ? dt >> 4 : dt & 15));
+            p.pending = dead_ticks * prescale * std::max(1u, t.divider);
+        } else if(tick && p.pending && --p.pending == 0) {
+            p.primary = p.raw;
+            p.complement = !p.raw;
+        }
+    }
+}
+
 static uint64_t timer4_next_ticks(atmega32u4_t const& cpu)
 {
     auto const& timer = cpu.timer4;
@@ -1737,6 +1775,8 @@ static void timer4_reschedule(atmega32u4_t& cpu)
         uint64_t timer_ticks = timer4_next_ticks(cpu);
         uint64_t source_ticks = source_until_timer4_ticks(
             timer.divider_cycle, timer.divider, timer_ticks);
+        if(cpu.timer4_deadtime_enabled(0) || cpu.timer4_deadtime_enabled(1) ||
+            cpu.timer4_deadtime_enabled(2)) source_ticks = 1;
         uint64_t cycles = source_cycles_until_ticks(cpu, source_ticks);
         if(cycles != UINT64_MAX)
             next = timer.prev_update_cycle + std::max<uint64_t>(1, cycles);
@@ -1773,15 +1813,56 @@ static void timer4_advance_to(atmega32u4_t& cpu, uint64_t target_cycle)
     if(timer4_running(cpu) && cycles != 0)
     {
         uint64_t source_ticks = timer4_source_ticks(cpu, cycles);
-        uint64_t timer_ticks = ticks_from_timer4_source(
-            timer.divider_cycle, source_ticks, timer.divider);
-        if(timer.divider != 0)
+        if(cpu.timer4_deadtime_enabled(0) || cpu.timer4_deadtime_enabled(1) ||
+            cpu.timer4_deadtime_enabled(2)) {
+            while(source_ticks--) {
+                timer4_deadtime_update(cpu, true);
+                if(++timer.divider_cycle >= timer.divider) {
+                    timer.divider_cycle = 0;
+                    timer4_advance_ticks(cpu, 1);
+                    timer4_deadtime_update(cpu, false);
+                }
+            }
+        } else {
+            uint64_t timer_ticks = ticks_from_timer4_source(
+                timer.divider_cycle, source_ticks, timer.divider);
             timer.divider_cycle = uint32_t(
                 (timer.divider_cycle + source_ticks) % timer.divider);
-        timer4_advance_ticks(cpu, timer_ticks);
+            timer4_advance_ticks(cpu, timer_ticks);
+        }
     }
 
     timer.prev_update_cycle = target_cycle;
+}
+
+void atmega32u4_t::timer4_fault_sample(bool pin, bool comparator, uint64_t sample_cycle)
+{
+    if(!is_32u4()) return;
+    auto& t = timer4;
+    auto& d = data[reg::addr::TCCR4D];
+    const bool level = d & 8 ? comparator : pin;
+    const bool edge = level != t.fault_level;
+    t.fault_level = level;
+    if(!(d & 0x40) || (data[reg::addr::PRR1] & 0x10)) {
+        t.fault_pending = false; return;
+    }
+    const bool selected = level == bool(d & 0x10);
+    if(!selected) { t.fault_pending = false; return; }
+    if(edge) {
+        t.fault_pending = true;
+        t.fault_due = sample_cycle + ((d & 0x20) ? 4 : 0);
+    }
+    if(!t.fault_pending || sample_cycle < t.fault_due) return;
+    t.fault_pending = false;
+    timer4_advance_to(*this, sample_cycle);
+    // A fault clears the COM bits and releases the pins to PORT/DDR.
+    data[reg::addr::TCCR4A] &= 0x0f;
+    data[reg::addr::TCCR4C] &= 0x03;
+    d = uint8_t((d & ~0x40) | 4);
+    timer4_deadtime_update(*this, false);
+    timer4_refresh_config(*this, false);
+    timer4_reschedule(*this);
+    schedule_interrupt_check();
 }
 
 void atmega32u4_t::update_timer4()
@@ -1827,7 +1908,14 @@ void atmega32u4_t::timer4_handle_st_regs(atmega32u4_t& cpu, uint16_t ptr, uint8_
     if(ptr == reg::addr::TC4H)
         x &= 0x07;
 
+    if(ptr == reg::addr::TCCR4D) {
+        // FPF4 is W1C. A zero write preserves the latched fault.
+        x = uint8_t((x & ~4) | (cpu.data[ptr] & 4 & ~x));
+        cpu.timer4.fault_pending = false;
+        cpu.schedule_interrupt_check();
+    }
     cpu.data[ptr] = x;
+    timer4_deadtime_update(cpu, false);
 
     if(ptr == reg::addr::TCNT4)
     {

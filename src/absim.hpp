@@ -474,6 +474,41 @@ struct atmega32u4_t
     void* jumperly_owner = nullptr;
     uint64_t jumperly_instructions = 0;
 
+    // ATmega2560 XMEM transaction-level attachment; never alias internal SRAM.
+    // The host callback receives the address driven on the enabled address lines.
+    int (*xmem_access)(atmega32u4_t&, uint16_t, bool, uint8_t) = nullptr;
+    unsigned xmem_extra_cycles = 0;
+    uint16_t xmem_last_address = 0;
+    uint8_t xmem_last_data = 0;
+    bool xmem_enabled() const { return is_2560() && (data[0x74] & 0x80); }
+    uint16_t xmem_address_mask() const {
+        unsigned n = data[0x75] & 7;
+        return uint16_t(n == 7 ? 0xffu : (0xffffu >> n));
+    }
+    uint16_t xmem_bus_address(uint16_t ptr) const {
+        const uint16_t address_mask = xmem_address_mask();
+        const uint8_t released = uint8_t(~(address_mask >> 8));
+        const uint8_t ddr = data[reg::addr::DDRC];
+        const uint8_t port = data[reg::addr::PORTC];
+        const uint8_t pin = data[reg::addr::PINC];
+        // XMM releases the high Port C pins back to GPIO. Their resolved
+        // pad levels still form the high address bits seen by external RAM.
+        const uint8_t gpio = uint8_t((port & ddr) | (pin & ~ddr));
+        return uint16_t((ptr & address_mask) | (uint16_t(gpio & released) << 8));
+    }
+    uint8_t xmem_transfer(uint16_t ptr, bool write, uint8_t value) {
+        unsigned srl = (data[0x74] >> 4) & 7;
+        bool lower = srl >= 2 && ptr < srl * 0x2000u;
+        unsigned waits = (data[0x74] >> (lower ? 0 : 2)) & 3;
+        // External SRAM costs one extra cycle per byte before the SRW waits.
+        xmem_extra_cycles += 1 + waits;
+        xmem_last_address = xmem_bus_address(ptr);
+        int result = xmem_access ? xmem_access(*this, xmem_last_address, write, value) : -1;
+        if(write) xmem_last_data = value;
+        else if(result >= 0) xmem_last_data = uint8_t(result);
+        return result >= 0 ? uint8_t(result) : (data[0x75] & 0x80 ? xmem_last_data : 0xff);
+    }
+
     inline uint8_t& gpr(uint8_t n)
     {
         assert(n < 32);
@@ -495,6 +530,8 @@ struct atmega32u4_t
         check_deref(ptr);
         if(!merged)
             just_read = ptr;
+        if(xmem_enabled() && ptr >= data_size())
+            return xmem_transfer(ptr, false, 0);
         if(!data_address_valid(ptr)) return 0;
         if(ptr < ld_handlers.size())
         {
@@ -512,6 +549,9 @@ struct atmega32u4_t
         check_deref(ptr);
         if(!merged)
             just_written = ptr;
+        if(xmem_enabled() && ptr >= data_size()) {
+            xmem_transfer(ptr, true, x); return;
+        }
         if(!data_address_valid(ptr)) return;
         if(ptr < st_handlers.size())
         {
@@ -526,7 +566,7 @@ struct atmega32u4_t
         if(is_2560())
         {
             if(ptr == 0x5c) x &= 1; // EIND
-            if(ptr == reg::addr::SPH) x &= 0x3f;
+            if(ptr == 0x75) x &= 0x87;
             if(ptr == reg::addr::EEARH) x &= 0x0f;
         }
         if(data_address_valid(ptr)) data[ptr] = x;
@@ -635,7 +675,7 @@ struct atmega32u4_t
 #ifndef ARDENS_NO_DEBUGGER
         if(addr == 0)
             autobreak(AB_NULL_DEREF);
-        else if(addr >= data_size())
+        else if(addr >= data_size() && !xmem_enabled())
             autobreak(AB_OOB_DEREF);
 #endif
     }
@@ -647,7 +687,7 @@ struct atmega32u4_t
         if(!pushed_at_least_once) return;
         // check min stack
         min_stack = std::min<uint32_t>(min_stack, tsp);
-        if(tsp < stack_check)
+        if(tsp < std::max<uint32_t>(stack_check, uint32_t(sram_start())))
             autobreak(AB_STACK_OVERFLOW);
 #endif
     }
@@ -749,7 +789,7 @@ struct atmega32u4_t
     bool decoded;
     void decode();
     void merge_instrs();
-    size_t addr_to_disassembled_index(uint16_t addr);
+    size_t addr_to_disassembled_index(uint32_t addr);
 
     static void st_handle_pin(atmega32u4_t& cpu, uint16_t ptr, uint8_t x);
     static void mega_ext_st(atmega32u4_t&, uint16_t, uint8_t);
@@ -879,6 +919,13 @@ struct atmega32u4_t
             a(phase_correct, count_down);
             a(update_ocrN_at_top, update_ocrN_at_bottom);
             a(fast_pwm, top_source_icr, compare_block_next_tick);
+            // These are live hardware states, not derivable from the guest
+            // registers alone. Preserve pending synchronized capture samples
+            // and output latches across save-state/time-travel restoration.
+            a(ocA, ocB, ocC);
+            a(capture_pin_level, capture_comparator_level);
+            a(capture_last_level, capture_initialized);
+            a(capture_pending, capture_pending_level, capture_pending_cycle);
         }
     };
     static void timer1_handle_st_regs(atmega32u4_t& cpu, uint16_t ptr, uint8_t x);
@@ -934,6 +981,16 @@ struct atmega32u4_t
         bool ocA = false, ocB = false, ocD = false;
         uint32_t start_delay_cycles;
         uint32_t tcnt_write_value;
+        struct dead_pair_t {
+            bool active = false, raw = false, primary = false, complement = false;
+            uint32_t pending = 0;
+            template<class A> void serialize(A& a) {
+                a(active, raw, primary, complement, pending);
+            }
+        };
+        std::array<dead_pair_t,3> dead_pairs{};
+        bool fault_level = false, fault_pending = false;
+        uint64_t fault_due = 0;
         template<class A> void serialize(A& a)
         {
             a(prev_update_cycle, next_update_cycle);
@@ -951,6 +1008,9 @@ struct atmega32u4_t
             a(compare_block_next_tick, tcnt_write_pending, tcnt_write_pending_seen);
             a(start_delay_cycles);
             a(tcnt_write_value);
+            a(ocA, ocB, ocD);
+            for(auto& pair : dead_pairs) a(pair);
+            a(fault_level, fault_pending, fault_due);
         }
     };
     static void timer4_handle_st_ocrN(atmega32u4_t& cpu, uint16_t ptr, uint8_t x);
@@ -958,6 +1018,8 @@ struct atmega32u4_t
     static void timer4_handle_st_tifr(atmega32u4_t& cpu, uint16_t ptr, uint8_t x);
     static uint8_t timer4_handle_ld_tcnt(atmega32u4_t& cpu, uint16_t ptr);
     void update_timer4();
+    void timer4_fault_sample(bool pin, bool comparator, uint64_t sample_cycle);
+    bool timer4_deadtime_enabled(unsigned channel) const;
     timer10_t timer4;
 
     // LEDs
@@ -1141,6 +1203,7 @@ struct atmega32u4_t
         uint16_t dpram_offset;
         uint8_t bank_count;
         uint8_t cpu_bank;
+        uint8_t host_bank;
         bool allocated;
 
         template<class A> void serialize(A& a)
@@ -1149,7 +1212,7 @@ struct atmega32u4_t
             a(uesta0x, uesta1x);
             a(uecfg0x, uecfg1x);
             a(ueienx, uebclx, uebchx);
-            a(banks, size, dpram_offset, bank_count, cpu_bank, allocated);
+            a(banks, size, dpram_offset, bank_count, cpu_bank, host_bank, allocated);
         }
     };
     struct usb_control_transfer_t
@@ -1203,38 +1266,66 @@ struct atmega32u4_t
         bool configured;
         bool line_encoding_set;
         bool control_line_state_set;
+        bool cdc_present;
+        uint8_t hid_in_mask;
+        uint8_t hid_out_mask;
+        std::array<uint8_t, 7> hid_interval;
+        uint16_t configuration_length;
+        uint16_t descriptor_length;
+        std::array<uint8_t, 512> descriptor;
 
         template<class A> void serialize(A& a)
         {
             a(next_cycle, phase, address, attached, reset_sent);
             a(configured, line_encoding_set, control_line_state_set);
+            a(cdc_present, hid_in_mask, hid_out_mask, hid_interval);
+            a(configuration_length, descriptor_length, descriptor);
         }
     };
     struct usb_state_t
     {
+        enum device_phase_t : uint8_t
+        {
+            DEVICE_DETACHED,
+            DEVICE_ATTACHED,
+            DEVICE_DEFAULT,
+            DEVICE_ADDRESSED,
+            DEVICE_CONFIGURED,
+        };
         usb_bus_state_t bus_state = USB_BUS_CONNECTED;
         std::array<usb_endpoint_t, 8> endpoints;
+        std::array<usb_bank_t, 7> hid_in_packets;
         usb_control_transfer_t control;
         usb_fake_host_t host;
         std::array<uint8_t, 832> dpram;
         uint64_t next_sof_cycle;
         uint64_t next_reset_cycle;
         uint64_t next_update_cycle;
+        uint64_t next_suspend_cycle;
+        uint64_t next_resume_cycle;
         uint16_t frame_number;
         uint8_t selected_endpoint;
         uint8_t uerst;
+        uint8_t device_phase;
+        bool suspended;
+        bool host_suspend_requested;
 
         template<class A> void serialize(A& a)
         {
-            a(bus_state, endpoints, control, host, dpram);
+            a(bus_state, endpoints, hid_in_packets, control, host, dpram);
             a(next_sof_cycle, next_reset_cycle, next_update_cycle);
-            a(frame_number, selected_endpoint, uerst);
+            a(next_suspend_cycle, next_resume_cycle);
+            a(frame_number, selected_endpoint, uerst, device_phase);
+            a(suspended, host_suspend_requested);
         }
     };
     usb_state_t usb;
     static void usb_st_handler(atmega32u4_t& cpu, uint16_t ptr, uint8_t x);
     static uint8_t usb_ld_handler(atmega32u4_t& cpu, uint16_t ptr);
     void set_usb_vbus(bool connected, bool signal_transition = true);
+    void set_usb_suspend(bool suspended);
+    int usb_host_read(uint8_t endpoint, uint8_t* data, uint16_t capacity);
+    bool usb_host_write(uint8_t endpoint, uint8_t const* data, uint16_t length);
     void update_usb();
     void reset_usb();
 
@@ -1548,8 +1639,8 @@ struct w25q128_t
 struct elf_data_symbol_t
 {
     std::string name;
-    uint16_t addr;
-    uint16_t size;
+    uint32_t addr;
+    uint32_t size;
     uint16_t color_index;
     bool weak;
     bool global;
@@ -1593,10 +1684,10 @@ struct elf_data_t
     uint16_t data_end;
     uint16_t bss_begin;
     uint16_t bss_end;
-    using map_type = std::map<uint16_t, elf_data_symbol_t>;
+    using map_type = std::map<uint32_t, elf_data_symbol_t>;
     map_type text_symbols;
     map_type data_symbols;
-    std::vector<uint16_t> text_symbols_sorted;
+    std::vector<uint32_t> text_symbols_sorted;
     std::vector<uint16_t> data_symbols_sorted;
     std::vector<uint16_t> data_symbols_sorted_size;
 
@@ -1609,10 +1700,10 @@ struct elf_data_t
     std::vector<source_file_t> source_files;
     std::unordered_map<std::string, int> source_file_names;
     using source_line = std::pair<int, int>; // file index, line
-    std::unordered_map<uint16_t, source_line> source_lines;
+    std::unordered_map<uint32_t, source_line> source_lines;
 
     std::vector<disassembled_instr_t> asm_with_source;
-    size_t addr_to_disassembled_index(uint16_t addr);
+    size_t addr_to_disassembled_index(uint32_t addr);
 
     std::vector<char> fdata;
 #ifdef ARDENS_LLVM
@@ -1637,13 +1728,13 @@ struct elf_data_t
 // game save data
 struct savedata_t
 {
-    static constexpr size_t MAX_EEPROM_BYTES = 1024;
+    static constexpr size_t MAX_EEPROM_BYTES = atmega32u4_t::MAX_EEPROM_SIZE_BYTES;
     static constexpr size_t MAX_FX_SECTORS = w25q128_t::NUM_SECTORS;
 
     uint64_t game_hash;
     std::vector<uint8_t> eeprom;
     std::map<uint32_t, std::array<uint8_t, 4096>> fx_sectors;
-    std::bitset<1024> eeprom_modified_bytes;
+    std::bitset<atmega32u4_t::MAX_EEPROM_SIZE_BYTES> eeprom_modified_bytes;
 
     template<class A> void serialize(A& a)
     {
@@ -1672,12 +1763,12 @@ struct arduboy_config_t
 };
 
 static constexpr size_t ARDUBOY_NUM_INSTRS =
-    atmega32u4_t::PROG_SIZE_BYTES / 2;
+    atmega32u4_t::MAX_PROG_SIZE_BYTES / 2;
 
 struct arduboy_profiler_hotspot_t
 {
     uint64_t count{};
-    uint16_t begin{}, end{};
+    uint32_t begin{}, end{};
     template <class A> void serialize(A& a) { a(count, begin, end); }
 };
 
@@ -1732,7 +1823,7 @@ struct arduboy_program_state_t
 
 struct arduboy_profiler_state_t
 {
-    std::array<uint64_t, ARDUBOY_NUM_INSTRS> counts{};
+    std::vector<uint64_t> counts;
     uint64_t total{};
     uint64_t total_with_sleep{};
 
@@ -1757,7 +1848,7 @@ struct arduboy_profiler_state_t
     
     uint64_t cached_total{};
     uint64_t cached_total_with_sleep{};
-    std::array<arduboy_profiler_hotspot_t, ARDUBOY_NUM_INSTRS> hotspots{};
+    std::vector<arduboy_profiler_hotspot_t> hotspots;
     uint32_t num_hotspots{};
     std::vector<arduboy_profiler_hotspot_t> hotspots_symbol;
 };
@@ -1765,7 +1856,7 @@ struct arduboy_profiler_state_t
 struct arduboy_debugger_state_t
 {
     // breakpoints
-    std::bitset<ARDUBOY_NUM_INSTRS> breakpoints;
+    std::bitset<atmega32u4_t::MAX_PROG_SIZE_BYTES / 2> breakpoints;
     std::bitset<atmega32u4_t::DATA_SIZE_BYTES> breakpoints_rd;
     std::bitset<atmega32u4_t::DATA_SIZE_BYTES> breakpoints_wr;
     bool allow_nonstep_breakpoints{};
@@ -1808,7 +1899,7 @@ struct arduboy_t
 
     void update_game_hash();
     void reload_fx();
-    elf_data_symbol_t const* symbol_for_prog_addr(uint16_t addr);
+    elf_data_symbol_t const* symbol_for_prog_addr(uint32_t addr);
     elf_data_symbol_t const* symbol_for_data_addr(uint16_t addr);
 
     void profiler_build_hotspots();

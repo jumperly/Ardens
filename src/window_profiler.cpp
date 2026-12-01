@@ -11,8 +11,8 @@ static void hotspot_row(int i)
     auto const& h = settings.profiler_group_symbols ?
         app.emulator->profiler_state.hotspots_symbol[i] :
         app.emulator->profiler_state.hotspots[i];
-    uint16_t addr_begin = app.emulator->core_state.cpu.disassembled_prog[h.begin].addr;
-    uint16_t addr_end   = app.emulator->core_state.cpu.disassembled_prog[h.end].addr;
+    uint32_t addr_begin = app.emulator->core_state.cpu.disassembled_prog[h.begin].addr;
+    uint32_t addr_end   = app.emulator->core_state.cpu.disassembled_prog[h.end].addr;
     TableSetColumnIndex(0);
     char b[16];
     auto pos = GetCursorPos();
@@ -38,8 +38,8 @@ static void hotspot_row(int i)
     }
     Text("%6.2f%%", double(h.count) * 100 / app.emulator->profiler_state.cached_total_with_sleep);
     SameLine();
-    Text("0x%04x-0x%04x", addr_begin, addr_end);
-    
+    Text("0x%06x-0x%06x", addr_begin, addr_end);
+
     if(!app.emulator->program_state.elf) return;
     auto const* sym = app.emulator->symbol_for_prog_addr(addr_begin);
     if(!sym) return;
@@ -93,7 +93,7 @@ void window_profiler(bool& open)
 {
     using namespace ImGui;
     if(!open) return;
-    
+
     SetNextWindowSize({ 150 * app.pixel_ratio, 300 * app.pixel_ratio }, ImGuiCond_FirstUseEver);
     if(Begin("Profiler", &open) && app.emulator->core_state.cpu.decoded)
     {

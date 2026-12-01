@@ -543,6 +543,7 @@ ARDENS_FORCEINLINE bool atmega32u4_t::check_interrupt(
     //if(wakeup_cycles != 0) return false;
     assert(wakeup_cycles == 0);
     push_stack_frame(pc);
+    xmem_extra_cycles = 0;
     push_pc(pc);
     if(vector != 0 && (data[reg::addr::MCUCR] & reg::bit::MCUCR::IVSEL) != 0)
         pc = vector + bootloader_address();
@@ -550,7 +551,8 @@ ARDENS_FORCEINLINE bool atmega32u4_t::check_interrupt(
         pc = vector;
     tifr &= ~flag;
     data[reg::addr::SREG] &= ~reg::bit::SREG::I;
-    wakeup_cycles = is_2560() ? 5 : 4;
+    wakeup_cycles = uint8_t((is_2560() ? 5 : 4) + xmem_extra_cycles);
+    xmem_extra_cycles = 0;
     if(!active)
         wakeup_cycles += 4;
     active = false;
@@ -700,6 +702,8 @@ ARDENS_FORCEINLINE void atmega32u4_t::check_all_interrupts()
         if(check_interrupt(0x50, i & reg::bit::TIFR4::OCF4D, tifr4)) return; // TIMER4 COMPD
         if(check_interrupt(0x52, i & reg::bit::TIFR4::TOV4, tifr4)) return; // TIMER4 OVF
     }
+    auto& fault = data[reg::addr::TCCR4D];
+    if((fault & 0x84) == 0x84 && check_interrupt(0x54, 4, fault)) return;
 }
 
 // ATmega328P vector addresses are word addresses (two words per vector).
@@ -824,7 +828,7 @@ void atmega32u4_t::check_2560_interrupts()
     uart(0x130, 108);
 }
 
-size_t atmega32u4_t::addr_to_disassembled_index(uint16_t addr)
+size_t atmega32u4_t::addr_to_disassembled_index(uint32_t addr)
 {
     absim::disassembled_instr_t temp;
     temp.addr = addr;
@@ -895,7 +899,7 @@ ARDENS_FORCEINLINE uint32_t atmega32u4_t::advance_cycle()
         executing_instr_pc = pc;
 #endif
         const uint32_t last_pc = uint32_t(program_size() / 2);
-        if(max_merged_cycles < 0 ||
+        if(xmem_enabled() || max_merged_cycles < 0 ||
 #ifndef ARDENS_NO_DEBUGGER
             no_merged ||
 #endif
@@ -911,9 +915,12 @@ ARDENS_FORCEINLINE uint32_t atmega32u4_t::advance_cycle()
             auto const& i = decoded_prog[pc];
             prev_sreg = sreg;
             ++jumperly_instructions;
+            xmem_extra_cycles = 0;
             cycles = INSTR_MAP[i.func](*this, i);
             pc &= is_2560() ? pc_mask() : 0xffffu;
             assert(cycles <= MAX_INSTR_CYCLES);
+            cycles += xmem_extra_cycles;
+            xmem_extra_cycles = 0;
             cycle_count += cycles;
         }
         else

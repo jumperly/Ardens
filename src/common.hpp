@@ -269,7 +269,7 @@ void flush_savedata(); // immediately save pending savedata
 
 // defined in window_data_space.cpp
 void symbol_tooltip(
-    uint16_t addr, absim::elf_data_symbol_t const& sym, bool prog = false);
+    uint32_t addr, absim::elf_data_symbol_t const& sym, bool prog = false);
 
 void window_disassembly(bool& open);
 void window_profiler(bool& open);

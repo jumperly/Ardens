@@ -1060,6 +1060,17 @@ uint32_t instr_bclr(atmega32u4_t& cpu, avr_instr_t i)
 template<bool merged>
 ARDENS_FORCEINLINE static void write_io_bit(atmega32u4_t& cpu, avr_instr_t i, bool set)
 {
+    const uint16_t data_addr = uint16_t(i.dst) + 32;
+    // Mega's PINA/PING and TIFR5 occupy low I/O addresses not present on
+    // the shared AVR5 profiles. PINx is write-one-to-toggle and TIFR5 is
+    // write-one-to-clear, so SBI/CBI must write only the selected bit just
+    // like the other PINx/TIFR registers below (never read-modify-write).
+    if(cpu.is_2560() && (data_addr == reg::addr::PINA ||
+        data_addr == reg::addr::PING || data_addr == reg::addr::TIFR5))
+    {
+        cpu.st_ior<merged>(i.dst, set ? i.src : 0);
+        return;
+    }
     switch(i.dst + 32)
     {
     case reg::addr::PINB:

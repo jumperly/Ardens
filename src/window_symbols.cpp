@@ -39,7 +39,7 @@ void window_symbols(bool& open)
         flags |= ImGuiTableFlags_NoClip;
         if(BeginTable("##symbols", 1, flags, { -1, -1 }))
         {
-            for(uint16_t addr : app.emulator->program_state.elf->text_symbols_sorted)
+            for(uint32_t addr : app.emulator->program_state.elf->text_symbols_sorted)
             {
                 auto const& sym = app.emulator->program_state.elf->text_symbols[addr];
                 if(!show_objects && sym.object) continue;

@@ -27,6 +27,9 @@ constexpr bool has_io_addr(uint8_t data_addr)
 
 namespace addr
 {
+    // ATmega2560-only low-I/O registers. They are deliberately named here
+    // because SBI/CBI have write-one semantics on PINx and timer flags.
+    static constexpr uint8_t PINA   = 0x20;
     static constexpr uint8_t PINB   = 0x23;
     static constexpr uint8_t DDRB   = 0x24;
     static constexpr uint8_t PORTB  = 0x25;
@@ -42,6 +45,7 @@ namespace addr
     static constexpr uint8_t PINF   = 0x2f;
     static constexpr uint8_t DDRF   = 0x30;
     static constexpr uint8_t PORTF  = 0x31;
+    static constexpr uint8_t PING   = 0x32;
 
     static constexpr uint8_t TIFR0  = 0x35;
     static constexpr uint8_t TIFR1  = 0x36;
@@ -186,9 +190,12 @@ namespace addr
     static constexpr uint8_t UEBCHX  = 0xf3;
     static constexpr uint8_t UEINT   = 0xf4;
 
+    // TIFR2 is shared by the 328P and Mega; TIFR5 is Mega-only.
+    static constexpr uint8_t TIFR2  = 0x37;
+    static constexpr uint8_t TIFR5  = 0x3a;
+
     // ATmega328P-only registers. USART0 overlaps 32U4 Timer4 addresses;
     // the device profile selects which peripheral owns them.
-    static constexpr uint8_t TIFR2  = 0x37;
     static constexpr uint8_t PCMSK1 = 0x6c;
     static constexpr uint8_t PCMSK2 = 0x6d;
     static constexpr uint8_t TIMSK2 = 0x70;

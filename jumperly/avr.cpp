@@ -48,15 +48,17 @@ struct Avr {
     enum Bus : uint32_t { NONE, I2C, SPI, ADC, RESET };
     atmega32u4_t cpu{};
     std::array<uint8_t,70> inputs{};
+    std::vector<uint8_t> xmem_sram; // explicitly attached memory, not board SRAM
+
     std::array<int32_t,18> analog_mv{};
     std::array<uint8_t,11> pin_sync_target{};
     std::array<uint8_t,11> pin_sync_sample{};
     std::array<uint64_t,11> pin_sync_due{};
     std::array<bool,11> pin_sync_pending{};
-    std::array<uint8_t,6> alt_sync_stage1{};
-    std::array<uint8_t,6> alt_sync_stage2{};
-    std::array<uint8_t,6> alt_sync_sample{};
-    std::array<uint8_t,6> alt_sync_input{};
+    std::array<uint8_t,7> alt_sync_stage1{};
+    std::array<uint8_t,7> alt_sync_stage2{};
+    std::array<uint8_t,7> alt_sync_sample{};
+    std::array<uint8_t,7> alt_sync_input{};
     uint64_t alt_sync_last_cycle = 0;
     bool alt_sync_clock_running = true;
     uint8_t last_pinb = 0, last_pinc = 0, last_pind = 0, last_pine = 0;
@@ -97,6 +99,14 @@ struct Avr {
         cpu.prog.fill(0xff);
         cpu.reset();
         cpu.jumperly_owner = this;
+        cpu.xmem_access = [](atmega32u4_t& c, uint16_t addr, bool write, uint8_t value) -> int {
+            auto& ram = static_cast<Avr*>(c.jumperly_owner)->xmem_sram;
+            if(ram.empty()) return -1;
+            // Physical SRAM of a selected power-of-two size ignores excess address bits.
+            auto& cell = ram[addr & (ram.size() - 1)];
+            if(write) cell = value;
+            return cell;
+        };
         cpu.no_merged = true;
         cpu.jumperly_i2c = [](atmega32u4_t& c, uint32_t, uint32_t) {
             return static_cast<Avr*>(c.jumperly_owner)->take_result(I2C);
@@ -442,19 +452,15 @@ struct Avr {
             serial_pos = 0;
             return;
         }
-        if(usb_rx.empty() || !cpu.usb.host.control_line_state_set) return;
+        if(usb_rx.empty() || !cpu.usb.host.control_line_state_set ||
+            !usb_link_active(cpu)) return;
         auto& ep = cpu.usb.endpoints[2];
         if(!usb_ep_configured(ep) || usb_ep_in(ep) || usb_ep_type(ep) != USB_EPTYPE_BULK) return;
-        auto& bank = usb_current_bank(ep);
-        if(bank.ready) return;
-        while(!usb_rx.empty() && bank.length < ep.size && bank.length < bank.data.size()) {
-            bank.data[bank.length++] = usb_rx.front();
-            usb_rx.pop_front();
-        }
-        bank.ready = true;
-        bank.offset = 0;
-        ep.ueintx |= reg::bit::UEINTX::RXOUTI | reg::bit::UEINTX::FIFOCON;
-        usb_update_endpoint_interrupts(cpu);
+        std::array<uint8_t, 256> packet{};
+        uint16_t count = uint16_t(std::min<size_t>(usb_rx.size(), ep.size));
+        for(uint16_t i = 0; i < count; ++i) packet[i] = usb_rx[i];
+        if(!usb_deliver_out_packet(cpu, 2, packet.data(), count, USB_EPTYPE_BULK)) return;
+        for(uint16_t i = 0; i < count; ++i) usb_rx.pop_front();
     }
     bool spi_enabled() const {
         return (cpu.data[addr::SPCR] & 0x40) &&
@@ -526,16 +532,32 @@ struct Avr {
         cpu.data[addr::SPSR] |= 0x80;
         cpu.schedule_interrupt_check();
     }
+    bool twi_owns(unsigned gpio) const {
+        return (cpu.data[addr::TWCR] & 4) &&
+            !(cpu.data[addr::PRR0] & 0x80) &&
+            (gpio == (cpu.is_2560() ? 21u : cpu.is_328p() ? 19u : 3u) ||
+             gpio == (cpu.is_2560() ? 20u : cpu.is_328p() ? 18u : 2u));
+    }
     uint32_t drive(unsigned gpio) const {
         auto p = pin(gpio);
         if(!p.reg) return 0;
-        // Hardware TWI pulls these open-drain pins low even if GPIO DDR is input.
-        if((cpu.data[addr::TWCR] & 4) && !(cpu.data[addr::PRR0] & 0x80)) {
-            if(gpio == (cpu.is_2560() ? 21u : cpu.is_328p() ? 19u : 3u) && cpu.twi_pull_scl_low) return 1;
-            if(gpio == (cpu.is_2560() ? 20u : cpu.is_328p() ? 18u : 2u) && cpu.twi_pull_sda_low) return 1;
-        }
         auto mask = 1u << p.bit;
+        // Only idle/boundary bus levels are visible through this instruction-level ABI.
+        // ALE/RD/WR pulses within the instruction require a phased electrical bus.
+        if(cpu.xmem_enabled()) {
+            if(p.reg == 0x20) return 0; // AD7:0 released between transactions
+            if(p.reg == 0x26 && ((cpu.xmem_address_mask() >> 8) & mask))
+                return (cpu.xmem_last_address & (mask << 8)) ? 2 : 1;
+            if(p.reg == 0x32 && p.bit <= 2) return p.bit == 2 ? 1 : 2;
+        }
         bool high = cpu.data[p.reg+2] & mask;
+        // TWEN overrides both DDR and PORT output drivers. PORT still selects
+        // the optional weak pull-up; a released line never drives push-pull.
+        if(twi_owns(gpio)) {
+            const bool scl = gpio == (cpu.is_2560() ? 21u : cpu.is_328p() ? 19u : 3u);
+            if(scl ? cpu.twi_pull_scl_low : cpu.twi_pull_sda_low) return 1;
+            return high && !(cpu.data[addr::MCUCR] & 0x10) ? 3 : 0;
+        }
         constexpr unsigned rx2560[] = {0,19,17,15};
         constexpr unsigned tx2560[] = {1,18,16,14};
         for(unsigned port=0; port<4; ++port) {
@@ -611,6 +633,11 @@ struct Avr {
         const Timer4Output timer4 = timer4_output(gpio);
         if(timer4.channel != 0) {
             if(cpu.data[addr::PRR1] & 0x10) return -1;
+            if(cpu.timer4_deadtime_enabled(timer4.channel - 1)) {
+                const auto& pair = cpu.timer4.dead_pairs[timer4.channel - 1];
+                bool level = timer4.complementary ? pair.complement : pair.primary;
+                return int(level != bool(cpu.data[addr::TCCR4B] & 0x80));
+            }
             if(timer4_pwm6() || timer4.channel == 1) {
                 control = addr::TCCR4A;
                 shift = 6;
@@ -788,6 +815,7 @@ struct Avr {
         return {std::max(a.frequency,c.frequency),or_mode ? 1-(1-a.duty)*(1-c.duty) : a.duty*c.duty};
     }
     int compare_output(unsigned gpio, bool include_pwm = false) const {
+        if(twi_owns(gpio)) return -1;
         if(cpu.is_2560()) return mega_compare_output(gpio, include_pwm);
         if(cpu.is_328p() || gpio != 11)
             return compare_output_channel(gpio, include_pwm);
@@ -818,6 +846,8 @@ struct Avr {
         if(cpu.is_328p() && !timer_pwm_clock_running(gpio)) return {};
         if(!cpu.is_328p() && cpu.sleep328p && cpu.sleep328p_mode != 0) return {};
         const Timer4Output timer4 = timer4_output(gpio);
+        if(timer4.channel && cpu.timer4_deadtime_enabled(timer4.channel - 1) &&
+            cpu.data[addr::DT4]) return {};
         if(!cpu.is_328p() && !timer_pwm_clock_running(oc1c ? 9 : gpio,
             timer4.channel != 0)) return {};
         if(drive(gpio) == 0 || drive(gpio) == 3) return {};
@@ -944,6 +974,7 @@ struct Avr {
         return {clock / (divider * period), duty};
     }
     Pwm pwm(unsigned gpio) const {
+        if(twi_owns(gpio)) return {};
         if(cpu.is_2560()) return mega_pwm(gpio);
         if(cpu.is_328p() || gpio != 11) return pwm_channel(gpio);
         const int oc0a = compare_output_channel(11, true);
@@ -1029,6 +1060,45 @@ struct Avr {
             cpu.schedule_interrupt_check();
         }
     }
+    // Advance already sampled alternate-function inputs before servicing
+    // timer events at the end of a multi-cycle instruction. A capture must
+    // see TCNT at its own sample clock, not a later compare/overflow clock.
+    void advance_alt_sync() {
+        if(alt_sync_clock_running) {
+            while(alt_sync_last_cycle < cpu.cycle_count) {
+                const auto previous = alt_sync_sample;
+                for(unsigned i=0; i<alt_sync_sample.size(); ++i) {
+                    alt_sync_sample[i] = alt_sync_stage2[i];
+                    alt_sync_stage2[i] = alt_sync_stage1[i];
+                    // refresh_inputs() runs immediately before the next CPU cycle.
+                    // The pad level captured at the preceding call is therefore
+                    // the value sampled by each elapsed clkI/O edge.
+                    alt_sync_stage1[i] = alt_sync_input[i];
+                }
+                ++alt_sync_last_cycle;
+                const uint64_t sample_cycle = alt_sync_last_cycle;
+                if(previous[0] != alt_sync_sample[0])
+                    cpu.timer_external_clock_edge(0, alt_sync_sample[0] != 0, sample_cycle, true);
+                if(previous[1] != alt_sync_sample[1])
+                    cpu.timer_external_clock_edge(
+                        cpu.is_2560() ? 5 : 1, alt_sync_sample[1] != 0, sample_cycle, true);
+                if(cpu.is_2560()) {
+                    cpu.timer4_capture_sample(alt_sync_sample[2] != 0, sample_cycle, true);
+                    cpu.timer5_capture_sample(alt_sync_sample[3] != 0, sample_cycle, true);
+                    cpu.timer1_capture_sample(alt_sync_sample[5] != 0, false, sample_cycle, true);
+                    cpu.timer1_capture_sample(alt_sync_sample[4] != 0, true, sample_cycle, true);
+                } else if(cpu.is_328p()) {
+                    cpu.timer1_capture_sample(alt_sync_sample[2] != 0, false, sample_cycle, true);
+                    cpu.timer1_capture_sample(alt_sync_sample[4] != 0, true, sample_cycle, true);
+                } else {
+                    cpu.timer1_capture_sample(alt_sync_sample[2] != 0, false, sample_cycle, true);
+                    cpu.timer3_capture_sample(alt_sync_sample[3] != 0, sample_cycle, true);
+                    cpu.timer1_capture_sample(alt_sync_sample[4] != 0, true, sample_cycle, true);
+                    cpu.timer4_fault_sample(alt_sync_sample[6] != 0, alt_sync_sample[4] != 0, sample_cycle);
+                }
+            }
+        }
+    }
     void refresh_inputs() {
         std::array<uint8_t,11> pin_targets{};
         for(unsigned gpio=0; gpio<pin_count(); ++gpio) {
@@ -1078,7 +1148,7 @@ struct Avr {
             const int index = pin_sync_index(pin_reg);
             return index >= 0 && (pin_targets[unsigned(index)] & mask) ? 1 : 0;
         };
-        std::array<uint8_t,6> alt_targets{};
+        std::array<uint8_t,7> alt_targets{};
         if(cpu.is_2560()) {
             alt_targets = {
                 physical_level(addr::PIND, 0x80), // T0 / PD7.
@@ -1107,40 +1177,9 @@ struct Avr {
                 0,
             };
         }
+        if(cpu.is_32u4()) alt_targets[6] = physical_level(addr::PIND, 1);
         const bool alt_clock_running = timer328p_clk_io_running(cpu);
-        if(alt_sync_clock_running) {
-            while(alt_sync_last_cycle < cpu.cycle_count) {
-                const auto previous = alt_sync_sample;
-                for(unsigned i=0; i<alt_sync_sample.size(); ++i) {
-                    alt_sync_sample[i] = alt_sync_stage2[i];
-                    alt_sync_stage2[i] = alt_sync_stage1[i];
-                    // refresh_inputs() runs immediately before the next CPU cycle.
-                    // The pad level captured at the preceding call is therefore
-                    // the value sampled by each elapsed clkI/O edge.
-                    alt_sync_stage1[i] = alt_sync_input[i];
-                }
-                ++alt_sync_last_cycle;
-                const uint64_t sample_cycle = alt_sync_last_cycle;
-                if(previous[0] != alt_sync_sample[0])
-                    cpu.timer_external_clock_edge(0, alt_sync_sample[0] != 0, sample_cycle, true);
-                if(previous[1] != alt_sync_sample[1])
-                    cpu.timer_external_clock_edge(
-                        cpu.is_2560() ? 5 : 1, alt_sync_sample[1] != 0, sample_cycle, true);
-                if(cpu.is_2560()) {
-                    cpu.timer4_capture_sample(alt_sync_sample[2] != 0, sample_cycle, true);
-                    cpu.timer5_capture_sample(alt_sync_sample[3] != 0, sample_cycle, true);
-                    cpu.timer1_capture_sample(alt_sync_sample[5] != 0, false, sample_cycle, true);
-                    cpu.timer1_capture_sample(alt_sync_sample[4] != 0, true, sample_cycle, true);
-                } else if(cpu.is_328p()) {
-                    cpu.timer1_capture_sample(alt_sync_sample[2] != 0, false, sample_cycle, true);
-                    cpu.timer1_capture_sample(alt_sync_sample[4] != 0, true, sample_cycle, true);
-                } else {
-                    cpu.timer1_capture_sample(alt_sync_sample[2] != 0, false, sample_cycle, true);
-                    cpu.timer3_capture_sample(alt_sync_sample[3] != 0, sample_cycle, true);
-                    cpu.timer1_capture_sample(alt_sync_sample[4] != 0, true, sample_cycle, true);
-                }
-            }
-        }
+        advance_alt_sync();
         // clkI/O stops in ADC-noise-reduction and deeper sleep modes. Preserve
         // the synchronizer stages, but do not shift through sleep cycles. On
         // wake, rebase at the first live clock and resume sampling the current
@@ -1280,6 +1319,23 @@ void avr_usb_vbus(Avr* a, uint32_t connected, uint32_t signal_transition) {
         a->serial_pos = 0;
     }
 }
+// Optional transaction-level SRAM device; default is physically unpopulated.
+uint32_t avr_xmem_sram(Avr* a, uint32_t size) {
+    if(!a->cpu.is_2560() || size > 65536 || (size && (size & (size - 1)))) return 0;
+    a->xmem_sram.assign(size, 0);
+    return 1;
+}
+void avr_usb_suspend(Avr* a, uint32_t suspended) {
+    if(a->cpu.is_32u4()) a->cpu.set_usb_suspend(suspended != 0);
+}
+int avr_usb_host_read(Avr* a, uint32_t endpoint, uint8_t* bytes, uint32_t capacity) {
+    if(!a->cpu.is_32u4() || endpoint >= 7 || capacity > 512) return -1;
+    return a->cpu.usb_host_read(uint8_t(endpoint), bytes, uint16_t(capacity));
+}
+uint32_t avr_usb_host_write(Avr* a, uint32_t endpoint, uint8_t const* bytes, uint32_t length) {
+    if(!a->cpu.is_32u4() || endpoint >= 7 || length > 512) return 0;
+    return a->cpu.usb_host_write(uint8_t(endpoint), bytes, uint16_t(length)) ? 1u : 0u;
+}
 double avr_cycles(Avr* a) { return double(a->oscillator_cycles); }
 double avr_instructions(Avr* a) { return double(a->cpu.jumperly_instructions); }
 uint32_t avr_gpio_state(Avr* a, uint32_t gpio) { return a->drive(gpio); }
@@ -1385,6 +1441,7 @@ uint32_t avr_run(Avr* a, uint32_t budget) {
         auto spi = c.spi_transmit_zero_cycle;
         bool spi_was_busy = c.spi_busy;
         c.advance_cycle();
+        a->advance_alt_sync();
         a->oscillator_cycles += (c.cycle_count - previous) * divider;
         // The 32U4 fast-SPI RX deadline is one cycle before its retained
         // transmit-zero boundary. Completing normally there is NOT a

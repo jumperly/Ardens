@@ -13,6 +13,8 @@ static constexpr uint8_t USB_EP_MASK =
 static constexpr uint8_t USB_EPTYPE_CONTROL = 0;
 static constexpr uint8_t USB_EPTYPE_BULK = 2;
 static constexpr uint8_t USB_EPTYPE_INTERRUPT = 3;
+static constexpr uint64_t USB_SUSPEND_CYCLES = 3 * USB_FRAME_CYCLES;
+static constexpr uint64_t USB_REMOTE_WAKE_CYCLES = 5 * USB_FRAME_CYCLES;
 
 static uint16_t usb_ep_size(uint8_t uecfg1x)
 {
@@ -58,6 +60,22 @@ static bool usb_ep_configured(atmega32u4_t::usb_endpoint_t const& ep)
         (ep.uesta0x & reg::bit::UESTA0X::CFGOK) != 0;
 }
 
+static bool usb_host_hid_endpoint(atmega32u4_t const& cpu,
+    uint8_t endpoint, bool direction_in)
+{
+    if(endpoint == 0 || endpoint >= 7) return false;
+    auto const& host = cpu.usb.host;
+    auto const& ep = cpu.usb.endpoints[endpoint];
+    if(!usb_ep_configured(ep) || usb_ep_type(ep) != USB_EPTYPE_INTERRUPT ||
+       usb_ep_in(ep) != direction_in) return false;
+    uint8_t mask = direction_in ? host.hid_in_mask : host.hid_out_mask;
+    if(mask & (1u << endpoint)) return true;
+    // Arduino AVR 1.8.6 can finish enumeration without transferring a
+    // configuration descriptor through the virtual EP0 host. On Leonardo
+    // CDC occupies EP1..3 and pluggable HID modules use EP4..6.
+    return false;
+}
+
 static bool usb_bus_connected(atmega32u4_t const& cpu)
 {
     return cpu.usb.bus_state == USB_BUS_CONNECTED;
@@ -79,6 +97,11 @@ static bool usb_clock_active(atmega32u4_t const& cpu)
 {
     return usb_device_attached(cpu) &&
         (cpu.data[reg::addr::USBCON] & reg::bit::USBCON::FRZCLK) == 0;
+}
+
+static bool usb_link_active(atmega32u4_t const& cpu)
+{
+    return usb_clock_active(cpu) && !cpu.usb.suspended;
 }
 
 static atmega32u4_t::usb_endpoint_t& usb_selected_ep(atmega32u4_t& cpu)
@@ -104,6 +127,22 @@ static void usb_clear_fifo(atmega32u4_t::usb_endpoint_t& ep)
     for(auto& bank : ep.banks)
         usb_clear_bank(bank);
     ep.cpu_bank = 0;
+    ep.host_bank = 0;
+}
+
+static void usb_advance_in_cpu_bank(atmega32u4_t::usb_endpoint_t& ep)
+{
+    if(ep.bank_count == 2 && ep.banks[ep.cpu_bank].ready &&
+        !ep.banks[ep.cpu_bank ^ 1].ready)
+        ep.cpu_bank ^= 1;
+}
+
+static int usb_ready_in_bank(atmega32u4_t::usb_endpoint_t const& ep)
+{
+    if(ep.banks[ep.host_bank].ready) return ep.host_bank;
+    if(ep.bank_count == 2 && ep.banks[ep.host_bank ^ 1].ready)
+        return ep.host_bank ^ 1;
+    return -1;
 }
 
 static uint16_t usb_bank_count_bytes(atmega32u4_t::usb_endpoint_t const& ep)
@@ -127,6 +166,7 @@ static void usb_update_vbus(atmega32u4_t& cpu)
 static void usb_update_endpoint(atmega32u4_t& cpu, uint8_t n)
 {
     auto& ep = cpu.usb.endpoints[n & USB_EP_MASK];
+    if(usb_ep_in(ep)) usb_advance_in_cpu_bank(ep);
     uint8_t uesta0x = ep.uesta0x &
         (reg::bit::UESTA0X::OVERFI |
          reg::bit::UESTA0X::UNDERFI |
@@ -152,11 +192,12 @@ static void usb_update_endpoint(atmega32u4_t& cpu, uint8_t n)
     else if(usb_ep_in(ep))
     {
         auto& bank = ep.banks[ep.cpu_bank & 1];
-        if(usb_ep_configured(ep) &&
-            !bank.ready &&
-            bank.length == 0 &&
-            (ep.ueintx & reg::bit::UEINTX::TXINI) == 0)
+        if(usb_ep_configured(ep) && !bank.ready && bank.length == 0)
         {
+            // An empty IN bank is writable even when FIFOCON remains set.
+            // FIFOCON is the FIFO-release flag, not an additional busy bit;
+            // gating TXINI on both flags leaves Arduino HID SendReport stuck
+            // with RWAL=0 after endpoint allocation/reset.
             ep.ueintx |= reg::bit::UEINTX::TXINI | reg::bit::UEINTX::FIFOCON;
         }
         bool writable = usb_ep_configured(ep) &&
@@ -225,6 +266,8 @@ static void usb_schedule(atmega32u4_t& cpu)
     c = std::min(c, cpu.usb.next_sof_cycle);
     c = std::min(c, cpu.usb.next_reset_cycle);
     c = std::min(c, cpu.usb.host.next_cycle);
+    c = std::min(c, cpu.usb.next_suspend_cycle);
+    c = std::min(c, cpu.usb.next_resume_cycle);
     cpu.usb.next_update_cycle = c;
     cpu.peripheral_queue.reschedule(c, PQ_USB);
 }
@@ -300,6 +343,52 @@ static void usb_start_control_transfer(
     usb_update_endpoint_interrupts(cpu);
 }
 
+static void usb_parse_configuration(atmega32u4_t::usb_fake_host_t& host)
+{
+    host.hid_in_mask = 0;
+    host.hid_out_mask = 0;
+    host.hid_interval.fill(1);
+    if(host.descriptor_length < 9 || host.descriptor[1] != 2)
+        return;
+
+    bool cdc_present = false;
+    bool hid_present = false;
+    bool hid_interface = false;
+    for(uint16_t i = 0; i + 2 <= host.descriptor_length;)
+    {
+        uint8_t length = host.descriptor[i];
+        if(length < 2 || i + length > host.descriptor_length)
+            break;
+        uint8_t type = host.descriptor[i + 1];
+        if(type == 4 && length >= 9)
+        {
+            uint8_t cls = host.descriptor[i + 5];
+            hid_interface = cls == 3;
+            if(hid_interface) hid_present = true;
+            if(cls == 2 || cls == 10) cdc_present = true;
+        }
+        else if(type == 5 && length >= 7 && hid_interface &&
+                (host.descriptor[i + 3] & 3) == USB_EPTYPE_INTERRUPT)
+        {
+            uint8_t address = host.descriptor[i + 2];
+            uint8_t endpoint = address & USB_EP_MASK;
+            if(endpoint > 0 && endpoint < 7)
+            {
+                if(address & 0x80)
+                {
+                    host.hid_in_mask |= uint8_t(1u << endpoint);
+                    host.hid_interval[endpoint] = std::max<uint8_t>(1, host.descriptor[i + 6]);
+                }
+                else host.hid_out_mask |= uint8_t(1u << endpoint);
+            }
+        }
+        i = uint16_t(i + length);
+    }
+    // A truncated or incomplete configuration must not suppress the CDC
+    // class requests needed by existing Arduino Leonardo Serial firmware.
+    host.cdc_present = cdc_present || !hid_present;
+}
+
 static void usb_finish_control_transfer(atmega32u4_t& cpu)
 {
     auto& host = cpu.usb.host;
@@ -308,11 +397,20 @@ static void usb_finish_control_transfer(atmega32u4_t& cpu)
     if(host.phase == atmega32u4_t::usb_fake_host_t::PHASE_SET_ADDRESS)
         host.address = 1;
     else if(host.phase == atmega32u4_t::usb_fake_host_t::PHASE_SET_CONFIGURATION)
+    {
         host.configured = true;
+        cpu.usb.device_phase = atmega32u4_t::usb_state_t::DEVICE_CONFIGURED;
+    }
     else if(host.phase == atmega32u4_t::usb_fake_host_t::PHASE_SET_LINE_ENCODING)
         host.line_encoding_set = true;
     else if(host.phase == atmega32u4_t::usb_fake_host_t::PHASE_SET_CONTROL_LINE_STATE)
         host.control_line_state_set = true;
+    else if(host.phase == atmega32u4_t::usb_fake_host_t::PHASE_CONFIGURATION_HEADER &&
+            host.descriptor_length >= 4)
+        host.configuration_length = uint16_t(host.descriptor[2]) |
+            (uint16_t(host.descriptor[3]) << 8);
+    else if(host.phase == atmega32u4_t::usb_fake_host_t::PHASE_CONFIGURATION_DESCRIPTOR)
+        usb_parse_configuration(host);
 
     (void)request;
     cpu.usb.control = {};
@@ -320,19 +418,25 @@ static void usb_finish_control_transfer(atmega32u4_t& cpu)
     switch(host.phase)
     {
     case atmega32u4_t::usb_fake_host_t::PHASE_SET_ADDRESS:
+        cpu.usb.device_phase = atmega32u4_t::usb_state_t::DEVICE_ADDRESSED;
         host.phase = atmega32u4_t::usb_fake_host_t::PHASE_DEVICE_DESCRIPTOR;
         break;
     case atmega32u4_t::usb_fake_host_t::PHASE_DEVICE_DESCRIPTOR:
         host.phase = atmega32u4_t::usb_fake_host_t::PHASE_CONFIGURATION_HEADER;
         break;
     case atmega32u4_t::usb_fake_host_t::PHASE_CONFIGURATION_HEADER:
-        host.phase = atmega32u4_t::usb_fake_host_t::PHASE_SET_CONFIGURATION;
+        host.descriptor_length = 0;
+        host.phase = host.configuration_length > 9 ?
+            atmega32u4_t::usb_fake_host_t::PHASE_CONFIGURATION_DESCRIPTOR :
+            atmega32u4_t::usb_fake_host_t::PHASE_SET_CONFIGURATION;
         break;
     case atmega32u4_t::usb_fake_host_t::PHASE_CONFIGURATION_DESCRIPTOR:
         host.phase = atmega32u4_t::usb_fake_host_t::PHASE_SET_CONFIGURATION;
         break;
     case atmega32u4_t::usb_fake_host_t::PHASE_SET_CONFIGURATION:
-        host.phase = atmega32u4_t::usb_fake_host_t::PHASE_SET_LINE_ENCODING;
+        host.phase = host.cdc_present ?
+            atmega32u4_t::usb_fake_host_t::PHASE_SET_LINE_ENCODING :
+            atmega32u4_t::usb_fake_host_t::PHASE_ENUMERATED;
         break;
     case atmega32u4_t::usb_fake_host_t::PHASE_SET_LINE_ENCODING:
         host.phase = atmega32u4_t::usb_fake_host_t::PHASE_SET_CONTROL_LINE_STATE;
@@ -453,6 +557,14 @@ static void usb_control_txini_cleared(atmega32u4_t& cpu)
         return;
 
     uint16_t n = bank.length;
+    auto& host = cpu.usb.host;
+    if(host.phase == atmega32u4_t::usb_fake_host_t::PHASE_CONFIGURATION_HEADER ||
+       host.phase == atmega32u4_t::usb_fake_host_t::PHASE_CONFIGURATION_DESCRIPTOR)
+    {
+        for(uint16_t i = 0; i < n &&
+            host.descriptor_length < host.descriptor.size(); ++i)
+            host.descriptor[host.descriptor_length++] = bank.data[i];
+    }
     control.in_drained = uint16_t(
         std::min<uint32_t>(0xffffu, uint32_t(control.in_drained) + n));
     usb_clear_fifo(ep0);
@@ -488,16 +600,89 @@ static void usb_drain_cdc_in(atmega32u4_t& cpu)
             usb_ep_type(ep) != USB_EPTYPE_BULK)
             continue;
 
-        auto& bank = ep.banks[0];
-        if(!bank.ready && bank.length == 0)
+        int index = usb_ready_in_bank(ep);
+        // Arduino AVR 1.8.6 sometimes leaves a short CDC TX bank pending
+        // until its SOF flush. The virtual serial monitor previously sampled
+        // that bank directly; preserve this behavior for the CDC bulk pipe.
+        // HID interrupt packets always require an explicit committed bank.
+        if(index < 0 && i == 3 &&
+            ep.banks[ep.cpu_bank].length != 0)
+            index = ep.cpu_bank;
+        if(index < 0)
             continue;
+        auto& bank = ep.banks[index];
 
         for(uint16_t j = 0; j < bank.length; ++j)
             cpu.serial_bytes.push_back(bank.data[j]);
         usb_clear_bank(bank);
-        ep.ueintx |= reg::bit::UEINTX::TXINI | reg::bit::UEINTX::FIFOCON;
+        ep.host_bank = uint8_t((index + 1) % ep.bank_count);
+        usb_advance_in_cpu_bank(ep);
+        if(!ep.banks[ep.cpu_bank].ready)
+            ep.ueintx |= reg::bit::UEINTX::TXINI | reg::bit::UEINTX::FIFOCON;
     }
     usb_update_endpoint_interrupts(cpu);
+}
+
+static void usb_poll_hid_in(atmega32u4_t& cpu)
+{
+    auto const& host = cpu.usb.host;
+    if(!host.configured || !usb_link_active(cpu)) return;
+
+    for(uint8_t n = 1; n < 7; ++n)
+    {
+        uint8_t interval = std::max<uint8_t>(1, host.hid_interval[n]);
+        if(!usb_host_hid_endpoint(cpu, n, true) ||
+            cpu.usb.frame_number % interval) continue;
+        auto& ep = cpu.usb.endpoints[n];
+        auto& packet = cpu.usb.hid_in_packets[n];
+        if(!usb_ep_configured(ep) || !usb_ep_in(ep) ||
+            usb_ep_type(ep) != USB_EPTYPE_INTERRUPT || packet.ready ||
+            (ep.ueconx & reg::bit::UECONX::STALLRQ)) continue;
+
+        int index = usb_ready_in_bank(ep);
+        if(index < 0) continue;
+        auto& bank = ep.banks[index];
+        packet.length = bank.length;
+        packet.offset = 0;
+        packet.ready = true;
+        std::copy_n(bank.data.begin(), bank.length, packet.data.begin());
+        usb_clear_bank(bank);
+        ep.host_bank = uint8_t((index + 1) % ep.bank_count);
+        usb_advance_in_cpu_bank(ep);
+        if(!ep.banks[ep.cpu_bank].ready)
+            ep.ueintx |= reg::bit::UEINTX::TXINI | reg::bit::UEINTX::FIFOCON;
+    }
+    usb_update_endpoint_interrupts(cpu);
+}
+
+static bool usb_deliver_out_packet(atmega32u4_t& cpu, uint8_t n,
+    uint8_t const* data, uint16_t length, uint8_t type)
+{
+    if(n == 0 || n >= 7 || !usb_link_active(cpu)) return false;
+    auto& ep = cpu.usb.endpoints[n];
+    if(!usb_ep_configured(ep) || usb_ep_in(ep) ||
+        usb_ep_type(ep) != type || length > ep.size ||
+        (ep.ueconx & reg::bit::UECONX::STALLRQ)) return false;
+
+    uint8_t index = ep.host_bank;
+    if(ep.banks[index].ready)
+    {
+        if(ep.bank_count != 2 || ep.banks[index ^ 1].ready) return false;
+        index ^= 1;
+    }
+    auto& bank = ep.banks[index];
+    std::copy_n(data, length, bank.data.begin());
+    bank.length = length;
+    bank.offset = 0;
+    bank.ready = true;
+    ep.host_bank = uint8_t((index + 1) % ep.bank_count);
+    if(!ep.banks[ep.cpu_bank].ready || ep.cpu_bank == index)
+    {
+        ep.cpu_bank = index;
+        ep.ueintx |= reg::bit::UEINTX::RXOUTI | reg::bit::UEINTX::FIFOCON;
+    }
+    usb_update_endpoint_interrupts(cpu);
+    return true;
 }
 
 static void usb_start_next_host_request(atmega32u4_t& cpu)
@@ -533,7 +718,9 @@ static void usb_start_next_host_request(atmega32u4_t& cpu)
         break;
     case atmega32u4_t::usb_fake_host_t::PHASE_CONFIGURATION_DESCRIPTOR:
         usb_start_control_transfer(
-            cpu, { 0x80, 0x06, 0x00, 0x02, 0x00, 0x00, 0xff, 0x00 },
+            cpu, { 0x80, 0x06, 0x00, 0x02, 0x00, 0x00,
+                uint8_t(std::min<uint16_t>(host.configuration_length, 512)),
+                uint8_t(std::min<uint16_t>(host.configuration_length, 512) >> 8) },
             nullptr, 0);
         break;
     case atmega32u4_t::usb_fake_host_t::PHASE_SET_CONFIGURATION:
@@ -566,9 +753,10 @@ static void usb_configure_endpoint(atmega32u4_t& cpu, uint8_t n)
     ep.allocated = false;
 
     bool alloc = (ep.uecfg1x & reg::bit::UECFG1X::ALLOC) != 0;
-    bool valid = alloc &&
+    uint16_t max_size = n == 1 ? 256 : 64;
+    bool valid = alloc && n < 7 &&
         ep.size != 0 &&
-        ep.size <= 256 &&
+        ep.size <= max_size &&
         ep.bank_count != 0;
 
     uint16_t offset = 0;
@@ -629,6 +817,12 @@ static void usb_bus_reset(atmega32u4_t& cpu)
         usb_reset_endpoint(cpu, i, false);
 
     cpu.data[reg::addr::UDADDR] = 0;
+    cpu.usb.device_phase = atmega32u4_t::usb_state_t::DEVICE_DEFAULT;
+    cpu.usb.suspended = false;
+    cpu.usb.host_suspend_requested = false;
+    cpu.usb.next_suspend_cycle = UINT64_MAX;
+    cpu.usb.next_resume_cycle = UINT64_MAX;
+    for(auto& packet : cpu.usb.hid_in_packets) usb_clear_bank(packet);
     cpu.data[reg::addr::UDINT] |= reg::bit::UDINT::EORSTI;
     cpu.usb.host.reset_sent = true;
     cpu.usb.host.phase = atmega32u4_t::usb_fake_host_t::PHASE_SET_ADDRESS;
@@ -647,12 +841,23 @@ static void usb_attach(atmega32u4_t& cpu)
     if(cpu.usb.host.attached)
         return;
     cpu.usb.host.attached = true;
+    cpu.usb.device_phase = atmega32u4_t::usb_state_t::DEVICE_ATTACHED;
     cpu.usb.host.reset_sent = false;
     cpu.usb.host.configured = false;
     cpu.usb.host.line_encoding_set = false;
     cpu.usb.host.control_line_state_set = false;
+    cpu.usb.host.cdc_present = true;
+    cpu.usb.host.hid_in_mask = 0;
+    cpu.usb.host.hid_out_mask = 0;
+    cpu.usb.host.hid_interval.fill(1);
+    cpu.usb.host.configuration_length = 0;
+    cpu.usb.host.descriptor_length = 0;
     cpu.usb.host.phase = atmega32u4_t::usb_fake_host_t::PHASE_IDLE;
     cpu.usb.control = {};
+    cpu.usb.suspended = false;
+    cpu.usb.host_suspend_requested = false;
+    cpu.usb.next_suspend_cycle = UINT64_MAX;
+    cpu.usb.next_resume_cycle = UINT64_MAX;
     cpu.usb.next_reset_cycle = cpu.cycle_count + USB_FRAME_CYCLES;
     cpu.usb.next_sof_cycle = cpu.cycle_count + USB_FRAME_CYCLES;
     usb_schedule(cpu);
@@ -660,6 +865,12 @@ static void usb_attach(atmega32u4_t& cpu)
 
 static void usb_detach(atmega32u4_t& cpu)
 {
+    cpu.usb.device_phase = atmega32u4_t::usb_state_t::DEVICE_DETACHED;
+    cpu.usb.suspended = false;
+    cpu.usb.host_suspend_requested = false;
+    cpu.usb.next_suspend_cycle = UINT64_MAX;
+    cpu.usb.next_resume_cycle = UINT64_MAX;
+    for(auto& packet : cpu.usb.hid_in_packets) usb_clear_bank(packet);
     cpu.usb.host.attached = false;
     cpu.usb.host.next_cycle = UINT64_MAX;
     cpu.usb.next_sof_cycle = UINT64_MAX;
@@ -694,6 +905,57 @@ void atmega32u4_t::set_usb_vbus(bool connected, bool signal_transition)
     schedule_interrupt_check();
 }
 
+void atmega32u4_t::set_usb_suspend(bool suspend)
+{
+    if(!usb_device_attached(*this)) return;
+    usb.host_suspend_requested = suspend;
+    if(suspend)
+    {
+        if(!usb.suspended)
+            usb.next_suspend_cycle = cycle_count + USB_SUSPEND_CYCLES;
+    }
+    else
+    {
+        usb.next_suspend_cycle = UINT64_MAX;
+        if(usb.suspended)
+        {
+            usb.suspended = false;
+            data[reg::addr::UDINT] &= ~reg::bit::UDINT::SUSPI;
+            data[reg::addr::UDINT] |= reg::bit::UDINT::WAKEUPI |
+                reg::bit::UDINT::EORSMI;
+            usb.next_sof_cycle = cycle_count + USB_FRAME_CYCLES;
+            usb_schedule_host(*this, USB_HOST_STEP_CYCLES);
+            schedule_interrupt_check();
+        }
+    }
+    usb_schedule(*this);
+}
+
+int atmega32u4_t::usb_host_read(uint8_t endpoint, uint8_t* bytes,
+    uint16_t capacity)
+{
+    if(!usb_device_attached(*this) || !usb.host.configured ||
+       !usb_host_hid_endpoint(*this, endpoint, true))
+        return -1;
+    auto& packet = usb.hid_in_packets[endpoint];
+    if(!packet.ready) return -1;
+    if(capacity < packet.length || (packet.length && !bytes)) return -2;
+    std::copy_n(packet.data.begin(), packet.length, bytes);
+    int result = packet.length;
+    usb_clear_bank(packet);
+    return result;
+}
+
+bool atmega32u4_t::usb_host_write(uint8_t endpoint, uint8_t const* bytes,
+    uint16_t length)
+{
+    if((length && !bytes) || !usb.host.configured ||
+       !usb_host_hid_endpoint(*this, endpoint, false))
+        return false;
+    return usb_deliver_out_packet(*this, endpoint, bytes, length,
+        USB_EPTYPE_INTERRUPT);
+}
+
 void atmega32u4_t::reset_usb()
 {
     usb_bus_state_t bus_state = usb.bus_state;
@@ -703,6 +965,8 @@ void atmega32u4_t::reset_usb()
     usb.next_reset_cycle = UINT64_MAX;
     usb.next_update_cycle = UINT64_MAX;
     usb.host.next_cycle = UINT64_MAX;
+    usb.next_suspend_cycle = UINT64_MAX;
+    usb.next_resume_cycle = UINT64_MAX;
     data[reg::addr::UDCON] = reg::bit::UDCON::DETACH;
     data[reg::addr::USBCON] = reg::bit::USBCON::FRZCLK;
     usb_update_vbus(*this);
@@ -787,6 +1051,7 @@ static void usb_commit_in_packet(atmega32u4_t& cpu, uint8_t n)
 
     bank.ready = true;
     ep.ueintx &= ~(reg::bit::UEINTX::RWAL | reg::bit::UEINTX::FIFOCON);
+    usb_advance_in_cpu_bank(ep);
     usb_schedule_host(cpu, USB_HOST_STEP_CYCLES);
 }
 
@@ -842,6 +1107,11 @@ void atmega32u4_t::usb_st_handler(atmega32u4_t& cpu, uint16_t ptr, uint8_t x)
             reg::bit::UDCON::LSM |
             reg::bit::UDCON::RSTCPU;
         cpu.data[ptr] = x;
+        if((x & reg::bit::UDCON::RMWKUP) && cpu.usb.suspended)
+        {
+            cpu.usb.next_resume_cycle = cpu.cycle_count + USB_REMOTE_WAKE_CYCLES;
+            usb_schedule(cpu);
+        }
         bool was_attached = (old & reg::bit::UDCON::DETACH) == 0;
         bool now_attached = (x & reg::bit::UDCON::DETACH) == 0;
         if(was_attached && !now_attached)
@@ -863,6 +1133,8 @@ void atmega32u4_t::usb_st_handler(atmega32u4_t& cpu, uint16_t ptr, uint8_t x)
 
     case reg::addr::UDADDR:
         cpu.data[ptr] = x;
+        if(x & reg::bit::UDADDR::ADDEN)
+            cpu.usb.device_phase = atmega32u4_t::usb_state_t::DEVICE_ADDRESSED;
         break;
 
     case reg::addr::UDFNUML:
@@ -896,6 +1168,9 @@ void atmega32u4_t::usb_st_handler(atmega32u4_t& cpu, uint16_t ptr, uint8_t x)
             reg::bit::UECONX::EPEN;
         if(x & reg::bit::UECONX::STALLRQC)
             x &= ~(reg::bit::UECONX::STALLRQ | reg::bit::UECONX::STALLRQC);
+        if(x & reg::bit::UECONX::RSTDT)
+            ep.uesta0x &= ~(reg::bit::UESTA0X::DTSEQ0 |
+                reg::bit::UESTA0X::DTSEQ1);
         x &= ~reg::bit::UECONX::RSTDT;
         ep.ueconx = x;
         if((old & reg::bit::UECONX::EPEN) &&
@@ -965,6 +1240,9 @@ void atmega32u4_t::usb_st_handler(atmega32u4_t& cpu, uint16_t ptr, uint8_t x)
         auto& ep = cpu.usb.endpoints[n];
         uint8_t old = ep.ueintx;
         ep.ueintx &= x;
+        bool released_fifo =
+            (old & reg::bit::UEINTX::FIFOCON) &&
+            !(ep.ueintx & reg::bit::UEINTX::FIFOCON);
         bool cleared_rxstpi =
             (old & reg::bit::UEINTX::RXSTPI) &&
             !(ep.ueintx & reg::bit::UEINTX::RXSTPI);
@@ -974,7 +1252,12 @@ void atmega32u4_t::usb_st_handler(atmega32u4_t& cpu, uint16_t ptr, uint8_t x)
         bool cleared_txini =
             (old & reg::bit::UEINTX::TXINI) &&
             !(ep.ueintx & reg::bit::UEINTX::TXINI);
-        if(cleared_rxouti || cleared_txini)
+        // The Arduino CDC bulk pipe clears TXINI to release a packet even
+        // when it leaves FIFOCON set. Keep that legacy bulk handshake
+        // while HID interrupt endpoints require both flag clears.
+        bool cdc_bulk_in = n == 3 && usb_ep_in(ep) &&
+            usb_ep_type(ep) == USB_EPTYPE_BULK;
+        if((n == 0 || cdc_bulk_in) && (cleared_rxouti || cleared_txini))
             ep.ueintx &= ~reg::bit::UEINTX::FIFOCON;
         if(n == 0)
         {
@@ -982,14 +1265,39 @@ void atmega32u4_t::usb_st_handler(atmega32u4_t& cpu, uint16_t ptr, uint8_t x)
                 usb_control_rxstpi_cleared(cpu);
             if(cleared_rxouti)
                 usb_control_rxouti_cleared(cpu);
-            if(cleared_txini)
+            // TXINI is also set during SETUP. Clearing RXSTPI and that
+            // initial TXINI together acknowledges SETUP, not an empty IN
+            // data packet; the first real packet is committed by a later
+            // TXINI clear after firmware has filled the FIFO.
+            if(cleared_txini && !cleared_rxstpi)
                 usb_control_txini_cleared(cpu);
         }
-        else if(cleared_rxouti && !usb_ep_in(ep))
+        else if(!usb_ep_in(ep) && released_fifo &&
+                !(ep.ueintx & reg::bit::UEINTX::RXOUTI))
         {
-            usb_clear_fifo(ep);
+            usb_clear_bank(usb_current_bank(ep));
+            if(ep.bank_count == 2 && ep.banks[ep.cpu_bank ^ 1].ready)
+            {
+                ep.cpu_bank ^= 1;
+                ep.ueintx |= reg::bit::UEINTX::RXOUTI |
+                    reg::bit::UEINTX::FIFOCON;
+            }
         }
-        else if(cleared_txini && usb_ep_in(ep))
+        else if(usb_ep_in(ep) && (x & reg::bit::UEINTX::RXOUTI))
+        {
+            // RXOUTI is the write-only KILLBK command on an IN endpoint.
+            int index = usb_ready_in_bank(ep);
+            if(index >= 0)
+            {
+                usb_clear_bank(ep.banks[index]);
+                usb_advance_in_cpu_bank(ep);
+            }
+        }
+        if(n != 0 && usb_ep_in(ep) &&
+           (released_fifo || cleared_txini) &&
+           !(ep.ueintx & (reg::bit::UEINTX::TXINI |
+                         reg::bit::UEINTX::FIFOCON)) &&
+           !usb_current_bank(ep).ready)
         {
             usb_commit_in_packet(cpu, n);
         }
@@ -1024,6 +1332,25 @@ void atmega32u4_t::update_usb()
         return;
     }
 
+    if(cycle_count >= usb.next_suspend_cycle)
+    {
+        usb.next_suspend_cycle = UINT64_MAX;
+        usb.suspended = true;
+        data[reg::addr::UDINT] &= ~reg::bit::UDINT::WAKEUPI;
+        data[reg::addr::UDINT] |= reg::bit::UDINT::SUSPI;
+        usb.next_sof_cycle = UINT64_MAX;
+        usb.host.next_cycle = UINT64_MAX;
+        schedule_interrupt_check();
+    }
+
+    if(cycle_count >= usb.next_resume_cycle)
+    {
+        usb.next_resume_cycle = UINT64_MAX;
+        data[reg::addr::UDCON] &= ~reg::bit::UDCON::RMWKUP;
+        data[reg::addr::UDINT] |= reg::bit::UDINT::UPRSMI;
+        set_usb_suspend(false);
+    }
+
     while(cycle_count >= usb.next_sof_cycle)
     {
         usb.frame_number = uint16_t((usb.frame_number + 1) & 0x07ff);
@@ -1033,11 +1360,12 @@ void atmega32u4_t::update_usb()
         // USB_GEN_vect uses SOFI to age RX/TX LED pulses and release the
         // active-low PORTB0/PORTD5 outputs after their 100 ms hold time.
         // Without the flag the firmware leaves both LEDs lit after DDR init.
-        if(usb_clock_active(*this))
+        if(usb_link_active(*this))
         {
             data[reg::addr::UDINT] |= reg::bit::UDINT::SOFI;
             if(data[reg::addr::UDIEN] & reg::bit::UDIEN::SOFE)
                 schedule_interrupt_check();
+            usb_poll_hid_in(*this);
         }
         usb.next_sof_cycle += USB_FRAME_CYCLES;
     }
@@ -1048,7 +1376,7 @@ void atmega32u4_t::update_usb()
     if(cycle_count >= usb.host.next_cycle)
     {
         usb.host.next_cycle = UINT64_MAX;
-        if(usb_clock_active(*this))
+        if(usb_link_active(*this))
         {
             if(usb.host.phase == usb_fake_host_t::PHASE_IDLE)
                 usb.host.phase = usb_fake_host_t::PHASE_SET_ADDRESS;

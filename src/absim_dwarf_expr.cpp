@@ -11,7 +11,7 @@ namespace absim
 
 struct stack_item
 {
-    uint16_t data;
+    uint32_t data;
     bool is_addr;
 };
 
@@ -19,8 +19,8 @@ struct expr_stack
 {
     std::vector<stack_item> data;
     void push(stack_item x) { data.push_back(x); }
-    template<class T> void push_data(T x) { data.push_back({ (uint16_t)x, false }); }
-    template<class T> void push_addr(T x) { data.push_back({ (uint16_t)x, true }); }
+    template<class T> void push_data(T x) { data.push_back({ uint32_t(x), false }); }
+    template<class T> void push_addr(T x) { data.push_back({ uint32_t(x), true }); }
     stack_item pop() { auto x = data.back(); data.pop_back(); return x; }
     stack_item top() { return data.back(); }
     bool has_two() const { return data.size() >= 2; }
@@ -180,61 +180,61 @@ dwarf_var_data dwarf_evaluate_location(
         {
             CHECK(!stack.empty());
             auto td = stack.pop();
-            int16_t t = (int16_t)td.data;
-            stack.push({ uint16_t(t < 0 ? -t : t), td.is_addr });
+            int32_t t = (int32_t)td.data;
+            stack.push({ uint32_t(t < 0 ? -t : t), td.is_addr });
         }
         else if(code == DW_OP_neg)
         {
             CHECK(!stack.empty());
             auto a = stack.pop();
-            stack.push({ uint16_t(-a.data), a.is_addr });
+            stack.push({ uint32_t(-a.data), a.is_addr });
         }
         else if(code == DW_OP_not)
         {
             CHECK(!stack.empty());
             auto a = stack.pop();
-            stack.push({ uint16_t(~a.data), a.is_addr });
+            stack.push({ uint32_t(~a.data), a.is_addr });
         }
         else if(code == DW_OP_and)
         {
             CHECK(stack.has_two());
             auto a = stack.pop();
             auto b = stack.pop();
-            stack.push({ uint16_t(a.data & b.data), a.is_addr || b.is_addr });
+            stack.push({ uint32_t(a.data & b.data), a.is_addr || b.is_addr });
         }
         else if(code == DW_OP_or)
         {
             CHECK(stack.has_two());
             auto a = stack.pop();
             auto b = stack.pop();
-            stack.push({ uint16_t(a.data | b.data), a.is_addr || b.is_addr });
+            stack.push({ uint32_t(a.data | b.data), a.is_addr || b.is_addr });
         }
         else if(code == DW_OP_xor)
         {
             CHECK(stack.has_two());
             auto a = stack.pop();
             auto b = stack.pop();
-            stack.push({ uint16_t(a.data ^ b.data), a.is_addr || b.is_addr });
+            stack.push({ uint32_t(a.data ^ b.data), a.is_addr || b.is_addr });
         }
         else if(code == DW_OP_plus)
         {
             CHECK(stack.has_two());
             auto a = stack.pop();
             auto b = stack.pop();
-            stack.push({ uint16_t(a.data + b.data), a.is_addr || b.is_addr });
+            stack.push({ uint32_t(a.data + b.data), a.is_addr || b.is_addr });
         }
         else if(code == DW_OP_plus_uconst)
         {
             CHECK(!stack.empty());
             auto a = stack.pop();
-            stack.push({ uint16_t(a.data + op.getRawOperand(0)), a.is_addr });
+            stack.push({ uint32_t(a.data + op.getRawOperand(0)), a.is_addr });
         }
         else if(code == DW_OP_mul)
         {
             CHECK(stack.has_two());
             auto a = stack.pop();
             auto b = stack.pop();
-            stack.push({ uint16_t((int16_t)a.data * (int16_t)b.data),
+            stack.push({ uint32_t((int32_t)a.data * (int32_t)b.data),
                 a.is_addr || b.is_addr });
         }
         else if(code == DW_OP_minus)
@@ -242,7 +242,7 @@ dwarf_var_data dwarf_evaluate_location(
             CHECK(stack.has_two());
             auto a = stack.pop();
             auto b = stack.pop();
-            stack.push({ uint16_t(b.data - a.data), a.is_addr || b.is_addr });
+            stack.push({ uint32_t(b.data - a.data), a.is_addr || b.is_addr });
         }
         else if(code == DW_OP_mod)
         {
@@ -250,7 +250,7 @@ dwarf_var_data dwarf_evaluate_location(
             auto a = stack.pop();
             auto b = stack.pop();
             CHECK(a.data != 0);
-            stack.push({ uint16_t(b.data % a.data), a.is_addr || b.is_addr });
+            stack.push({ uint32_t(b.data % a.data), a.is_addr || b.is_addr });
         }
         else if(code == DW_OP_shl)
         {
@@ -258,7 +258,7 @@ dwarf_var_data dwarf_evaluate_location(
             auto a = stack.pop();
             auto b = stack.pop();
             CHECK(a.data != 0);
-            stack.push({ uint16_t(b.data << a.data), a.is_addr || b.is_addr });
+            stack.push({ uint32_t(b.data << a.data), a.is_addr || b.is_addr });
         }
         else if(code == DW_OP_shr)
         {
@@ -266,7 +266,7 @@ dwarf_var_data dwarf_evaluate_location(
             auto a = stack.pop();
             auto b = stack.pop();
             CHECK(a.data != 0);
-            stack.push({ uint16_t(b.data >> a.data), a.is_addr || b.is_addr });
+            stack.push({ uint32_t(b.data >> a.data), a.is_addr || b.is_addr });
         }
         else if(code == DW_OP_shra)
         {
@@ -274,49 +274,49 @@ dwarf_var_data dwarf_evaluate_location(
             auto a = stack.pop();
             auto b = stack.pop();
             CHECK(a.data != 0);
-            stack.push({ uint16_t((int16_t)b.data >> a.data), a.is_addr || b.is_addr });
+            stack.push({ uint32_t((int32_t)b.data >> a.data), a.is_addr || b.is_addr });
         }
         else if(code == DW_OP_le)
         {
             CHECK(stack.has_two());
             auto a = stack.pop();
             auto b = stack.pop();
-            stack.push_data((int16_t)b.data <= (int16_t)a.data);
+            stack.push_data((int32_t)b.data <= (int32_t)a.data);
         }
         else if(code == DW_OP_ge)
         {
             CHECK(stack.has_two());
             auto a = stack.pop();
             auto b = stack.pop();
-            stack.push_data((int16_t)b.data >= (int16_t)a.data);
+            stack.push_data((int32_t)b.data >= (int32_t)a.data);
         }
         else if(code == DW_OP_eq)
         {
             CHECK(stack.has_two());
             auto a = stack.pop();
             auto b = stack.pop();
-            stack.push_data((int16_t)b.data == (int16_t)a.data);
+            stack.push_data((int32_t)b.data == (int32_t)a.data);
         }
         else if(code == DW_OP_lt)
         {
             CHECK(stack.has_two());
             auto a = stack.pop();
             auto b = stack.pop();
-            stack.push_data((int16_t)b.data < (int16_t)a.data);
+            stack.push_data((int32_t)b.data < (int32_t)a.data);
         }
         else if(code == DW_OP_gt)
         {
             CHECK(stack.has_two());
             auto a = stack.pop();
             auto b = stack.pop();
-            stack.push_data((int16_t)b.data > (int16_t)a.data);
+            stack.push_data((int32_t)b.data > (int32_t)a.data);
         }
         else if(code == DW_OP_ne)
         {
             CHECK(stack.has_two());
             auto a = stack.pop();
             auto b = stack.pop();
-            stack.push_data((int16_t)b.data != (int16_t)a.data);
+            stack.push_data((int32_t)b.data != (int32_t)a.data);
         }
         else if(code == DW_OP_nop)
         {
@@ -339,7 +339,7 @@ dwarf_var_data dwarf_evaluate_location(
             else
             {
                 auto t = stack.pop();
-                uint16_t data = t.data;
+                uint32_t data = t.data;
                 while(n != 0)
                 {
                     uint8_t byte;
@@ -363,8 +363,10 @@ dwarf_var_data dwarf_evaluate_location(
         }
         else if(code == DW_OP_addr)
         {
-            auto t = op.getRawOperand(0);
-            //t -= 0x800000;
+            auto t = uint32_t(op.getRawOperand(0));
+            // AVR ELF encodes SRAM VMAs at 0x800000 while the emulator
+            // data array uses the physical data-space offset.
+            if(t >= 0x800000 && t < 0x810000) t -= 0x800000;
             stack.push_addr(t);
         }
         else
@@ -375,7 +377,7 @@ dwarf_var_data dwarf_evaluate_location(
     if(!stack.empty())
     {
         auto t = stack.pop();
-        uint16_t data = t.data;
+        uint32_t data = t.data;
         while(i < d.size())
         {
             uint8_t byte;

@@ -61,13 +61,13 @@ static std::string dwarf_value_string_addr(
 }
 #endif
 
-static bool dwarf_symbol_tooltip(uint16_t addr, absim::elf_data_symbol_t const& sym, bool prog)
+static bool dwarf_symbol_tooltip(uint32_t addr, absim::elf_data_symbol_t const& sym, bool prog)
 {
 #ifdef ARDENS_LLVM
 
     if(!(addr >= sym.addr && addr < sym.addr + sym.size))
         return false;
-    uint16_t offset = uint16_t(addr - sym.addr);
+    uint32_t offset = addr - sym.addr;
 
     auto* dwarf = app.emulator->program_state.elf->dwarf_ctx.get();
     if(!dwarf) return false;
@@ -155,7 +155,7 @@ static char const* bit_access_label(absim::reg::register_info_t const& r, uint8_
     return "R0";
 }
 
-void symbol_tooltip(uint16_t addr, absim::elf_data_symbol_t const& sym, bool prog)
+void symbol_tooltip(uint32_t addr, absim::elf_data_symbol_t const& sym, bool prog)
 {
     using namespace ImGui;
 
