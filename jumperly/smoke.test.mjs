@@ -134,7 +134,9 @@ test('ATtiny13A MCUCR.PUD disables PORTB input pull-ups', async () => {
   e._initialize();
   const a = e.avr_new_device(3);
   const flash = new Uint8Array(1024).fill(255);
-  const words = [0xe001,0xbb08,0xb316,0xe400,0xbf05,0xb326,0xcfff];
+  // PORTB0 = 1, IN r19 at once, NOP, IN r17; MCUCR.PUD = 1, NOP, IN r18. DS40002307A 10.2.4,
+  // Figure 10-4: PINB shows a software assigned level only after a NOP.
+  const words = [0xe001,0xbb08,0xb336,0x0000,0xb316,0xe400,0xbf05,0x0000,0xb326,0xcfff];
   words.forEach((word, index) => {
     flash[index * 2] = word & 0xff;
     flash[index * 2 + 1] = word >> 8;
@@ -147,6 +149,7 @@ test('ATtiny13A MCUCR.PUD disables PORTB input pull-ups', async () => {
     assert.equal(e.avr_gpio_state(a, 0), 3);
     e.avr_run(a, 1000);
     e.avr_run(a, 1000);
+    assert.equal(e.avr_data_read(a, 19) & 1, 0);
     assert.equal(e.avr_data_read(a, 17) & 1, 1);
     assert.equal(e.avr_data_read(a, 18) & 1, 0);
     assert.equal(e.avr_gpio_state(a, 0), 0);
@@ -317,9 +320,12 @@ test('ATtiny13A Timer0 drives OC0A and reports PWM timing', async () => {
     e.avr_run(a, 10000); // Stop when DDRB changes PB0 to an output.
     assert.equal(e.avr_gpio_state(a, 0), 1);
     assert.ok(Math.abs(e.avr_pwm_freq(a, 0) - 4687.5) < 0.01);
-    assert.ok(Math.abs(e.avr_pwm_duty(a, 0) - 0.5) < 0.001);
+    // DS40002307A 11.5: OCR0A is double buffered in PWM modes; the 0x7f
+    // written after the start takes over at BOTTOM (Figure 11-6).
+    assert.ok(Math.abs(e.avr_pwm_duty(a, 0) - 1 / 256) < 0.001);
     e.avr_run(a, 10000); // Run through the first Timer0 overflow.
     assert.equal(e.avr_data_read(a, 0x58) & 0x02, 0x02);
+    assert.ok(Math.abs(e.avr_pwm_duty(a, 0) - 0.5) < 0.001);
     assert.equal(e.avr_gpio_state(a, 0), 2);
   } finally {
     e.free(p);
@@ -433,8 +439,12 @@ test('ATtiny13A phase-correct Timer0 PWM changes OC0A on both count directions',
     e.avr_run(a, 10000);
     assert.equal(e.avr_gpio_state(a, 0), 1);
     assert.ok(Math.abs(e.avr_pwm_freq(a, 0) - (1200000 / 510)) < 0.01);
-    assert.ok(Math.abs(e.avr_pwm_duty(a, 0) - (127 / 255)) < 0.001);
+    // DS40002307A 11.5: the buffered OCR0A takes over at TOP (Figure 11-7).
+    assert.equal(e.avr_pwm_duty(a, 0), 0);
     e.avr_run(a, 10000);
+    assert.ok(Math.abs(e.avr_pwm_duty(a, 0) - (127 / 255)) < 0.001);
+    assert.equal(e.avr_gpio_state(a, 0), 1);
+    e.avr_run(a, 10000); // The down-counting match at 0x7f sets OC0A.
     assert.equal(e.avr_gpio_state(a, 0), 2);
     assert.equal(e.avr_data_read(a, 0x58) & 0x04, 0x04);
   } finally {
@@ -583,4 +593,168 @@ test('ATtiny13A detects a masked pin change and enters PCINT vector 2', async ()
     e.free(p);
     e.avr_delete(a);
   }
+});
+
+// ATtiny13A I/O space addresses (DS40002307A register summary).
+const T13 = { ADCSRB: 0x03, TCCR0A: 0x2f, PINB: 0x16, DDRB: 0x17, PORTB: 0x18, PCMSK: 0x15, WDTCR: 0x21,
+  TCNT0: 0x32, TCCR0B: 0x33, MCUSR: 0x34, OCR0A: 0x36, TIFR0: 0x38 };
+const ldi = (d, k) => 0xe000 | ((k & 0xf0) << 4) | ((d - 16) << 4) | (k & 0x0f);
+const out = (io, r) => 0xb800 | ((io & 0x30) << 5) | (r << 4) | (io & 0x0f);
+const inp = (d, io) => 0xb000 | ((io & 0x30) << 5) | (d << 4) | (io & 0x0f);
+const sbi = (io, b) => 0x9a00 | (io << 3) | b;
+const cbi = (io, b) => 0x9800 | (io << 3) | b;
+const NOP = 0x0000;
+const LOOP = 0xcfff;
+
+async function withTiny(words, body) {
+  const { instance } = await WebAssembly.instantiate(wasm, {
+    env: { emscripten_notify_memory_growth() {} },
+    wasi_snapshot_preview1: { random_get: () => 0 },
+  });
+  const e = instance.exports;
+  e._initialize();
+  const a = e.avr_new_device(3);
+  const flash = new Uint8Array(1024).fill(255);
+  words.forEach((word, index) => {
+    flash[index * 2] = word & 0xff;
+    flash[index * 2 + 1] = word >> 8;
+  });
+  const p = e.malloc(flash.length);
+  try {
+    new Uint8Array(e.memory.buffer, p, flash.length).set(flash);
+    assert.equal(e.avr_load(a, p, flash.length), 1);
+    await body(e, a);
+  } finally {
+    e.free(p);
+    e.avr_delete(a);
+  }
+}
+
+// Runs until the program sits in its final loop; every pin change stops avr_run.
+const settle = (e, a) => {
+  for (let i = 0; i < 20; i++) e.avr_run(a, 2000);
+};
+
+test('ATtiny13A SBI and CBI change only the addressed bit of any I/O register', async () => {
+  // DS40002307A 5.4: "unlike most other AVRs, the CBI and SBI instructions will only operate
+  // on the specified bit". PORTB, DDRB, PCMSK and ADCSRB share addresses with ATmega flag
+  // registers, whose bit instructions behave differently.
+  await withTiny([
+    ldi(16, 0x1d), out(T13.PORTB, 16), cbi(T13.PORTB, 0), sbi(T13.PORTB, 1),
+    ldi(16, 0x0c), out(T13.DDRB, 16), sbi(T13.DDRB, 0),
+    ldi(16, 0x18), out(T13.PCMSK, 16), sbi(T13.PCMSK, 0),
+    ldi(16, 0x43), out(T13.ADCSRB, 16), cbi(T13.ADCSRB, 6),
+    LOOP,
+  ], (e, a) => {
+    settle(e, a);
+    assert.equal(e.avr_data_read(a, 0x38), 0x1e);
+    assert.equal(e.avr_data_read(a, 0x37), 0x0d);
+    assert.equal(e.avr_data_read(a, 0x35), 0x19);
+    assert.equal(e.avr_data_read(a, 0x23), 0x03);
+  });
+});
+
+test('ATtiny13A Timer0 sets OCF0A at the timer clock after TCNT0 equals OCR0A', async () => {
+  // DS40002307A 11.5 and Figure 11-10: the match sets the flag at the next timer clock.
+  // Timer0 on clkI/O counts once per cycle; the program reads TCNT0 and TIFR0 in turn, so
+  // TIFR0 is read at TCNT0 = OCR0A for 8 and at OCR0A + 1 for 9.
+  const reads = [];
+  for (let r = 1; r <= 20; r += 2) reads.push(inp(r, T13.TCNT0), inp(r + 1, T13.TIFR0));
+  for (const ocr of [8, 9]) {
+    await withTiny([ldi(16, ocr), out(T13.OCR0A, 16), ldi(16, 1), out(T13.TCCR0B, 16), ...reads, LOOP],
+      (e, a) => {
+        settle(e, a);
+        const value = (r) => e.avr_data_read(a, r);
+        let seen = false;
+        for (let r = 1; r <= 20; r += 2) {
+          // TIFR0 is read one cycle after TCNT0, while the counter holds TCNT0 + 1.
+          const counter = value(r) + 1;
+          if (counter === ocr || counter === ocr + 1) seen = true;
+          assert.equal((value(r + 1) & 0x04) !== 0, counter > ocr, `TCNT0 ${counter}`);
+        }
+        assert.ok(seen);
+      });
+  }
+});
+
+test('ATtiny13A TCNT0 write blocks the compare match of the next timer clock', async () => {
+  // DS40002307A 11.5.2, also with the timer stopped. OCR0A = TCNT0 = 0x10, then start: no flag.
+  // Then OCR0A = TCNT0 + 4 without a TCNT0 write: the flag comes.
+  await withTiny([
+    ldi(16, 0x10), out(T13.OCR0A, 16), out(T13.TCNT0, 16), ldi(16, 1), out(T13.TCCR0B, 16),
+    NOP, NOP, NOP, inp(17, T13.TIFR0),
+    inp(19, T13.TCNT0), 0x5f3c /* SUBI r19,-4 */, out(T13.OCR0A, 19),
+    NOP, NOP, NOP, NOP, NOP, inp(20, T13.TIFR0),
+    LOOP,
+  ], (e, a) => {
+    settle(e, a);
+    assert.equal(e.avr_data_read(a, 17) & 0x04, 0);
+    assert.equal(e.avr_data_read(a, 20) & 0x04, 0x04);
+  });
+  // Without the TCNT0 write the reset values OCR0A = TCNT0 = 0 match on the first clock.
+  await withTiny([ldi(16, 1), out(T13.TCCR0B, 16), NOP, NOP, inp(17, T13.TIFR0), LOOP], (e, a) => {
+    settle(e, a);
+    assert.equal(e.avr_data_read(a, 17) & 0x04, 0x04);
+  });
+});
+
+test('ATtiny13A FOC0A forces OC0A in normal mode without the flag', async () => {
+  // DS40002307A 11.9.2: the strobe changes OC0A per COM0A, sets no flag and reads as zero;
+  // in a PWM mode it does nothing.
+  await withTiny([
+    ldi(16, 0x40), out(T13.TCCR0A, 16), sbi(T13.DDRB, 0),
+    ldi(16, 0x80), out(T13.TCCR0B, 16), inp(17, T13.TCCR0B), inp(18, T13.TIFR0),
+    LOOP,
+  ], (e, a) => {
+    settle(e, a);
+    assert.equal(e.avr_gpio_state(a, 0), 2);
+    assert.equal(e.avr_data_read(a, 17), 0);
+    assert.equal(e.avr_data_read(a, 18) & 0x04, 0);
+  });
+  await withTiny([
+    ldi(16, 0x43), out(T13.TCCR0A, 16), sbi(T13.DDRB, 0),
+    ldi(16, 0x80), out(T13.TCCR0B, 16), LOOP,
+  ], (e, a) => {
+    settle(e, a);
+    assert.equal(e.avr_gpio_state(a, 0), 1);
+  });
+});
+
+test('ATtiny13A fast PWM gives a narrow spike at OCR0A = 0 and a steady level at MAX', async () => {
+  // DS40002307A 11.7.3: OCR0A at BOTTOM gives a spike of one timer clock every MAX + 1 clocks;
+  // at MAX the output stays high (non-inverting). Timer0 at clkI/O/8: one timer clock is
+  // 8 CPU cycles, 64 oscillator cycles at the factory 9.6 MHz / 8.
+  await withTiny([
+    ldi(16, 0x83), out(T13.TCCR0A, 16), ldi(16, 2), out(T13.TCCR0B, 16), sbi(T13.DDRB, 0),
+    LOOP,
+  ], (e, a) => {
+    for (let i = 0; i < 4 && e.avr_gpio_state(a, 0) !== 2; i++) e.avr_run(a, 20000);
+    assert.equal(e.avr_gpio_state(a, 0), 2);
+    const high = e.avr_run(a, 20000);
+    assert.equal(e.avr_gpio_state(a, 0), 1);
+    assert.ok(Math.abs(high - 64) <= 16, `high ${high}`);
+    const low = e.avr_run(a, 20000);
+    assert.equal(e.avr_gpio_state(a, 0), 2);
+    assert.ok(Math.abs(low - 255 * 64) <= 16, `low ${low}`);
+  });
+  await withTiny([
+    ldi(16, 0xff), out(T13.OCR0A, 16), ldi(16, 0x83), out(T13.TCCR0A, 16),
+    ldi(16, 2), out(T13.TCCR0B, 16), sbi(T13.DDRB, 0), LOOP,
+  ], (e, a) => {
+    for (let i = 0; i < 4 && e.avr_gpio_state(a, 0) !== 2; i++) e.avr_run(a, 20000);
+    assert.equal(e.avr_gpio_state(a, 0), 2);
+    assert.equal(e.avr_run(a, 100000), 100000);
+    assert.equal(e.avr_gpio_state(a, 0), 2);
+  });
+});
+
+test('ATtiny13A watchdog resets after 2K cycles of the 128 kHz oscillator', async () => {
+  // DS40002307A Table 8-2: WDP = 0 gives 2K cycles, 16 ms; 153600 cycles of the 9.6 MHz
+  // oscillator. WDE alone may be set by any write (8.5.2); the reset sets WDRF (8.5.1).
+  await withTiny([ldi(16, 0x08), out(T13.WDTCR, 16), LOOP], (e, a) => {
+    e.avr_run(a, 150000);
+    assert.equal(e.avr_data_read(a, 0x54) & 0x08, 0);
+    e.avr_run(a, 8000);
+    assert.equal(e.avr_data_read(a, 0x54) & 0x08, 0x08);
+  });
 });

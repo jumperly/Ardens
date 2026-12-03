@@ -429,6 +429,8 @@ struct atmega32u4_t
     size_t sram_start() const { return is_tiny13a() ? 0x60 : is_2560() ? 0x200 : 0x100; }
     uint32_t pc_mask() const { return uint32_t(program_size() / 2 - 1); }
     uint8_t reset_cause_mask() const { return is_tiny13a() || is_328p() ? 0x0f : is_2560() ? 0x1f : 0x3f; }
+    // WDTCSR, or the ATtiny13A's WDTCR at I/O 0x21 with the same bit layout.
+    uint16_t watchdog_csr_addr() const { return is_tiny13a() ? 0x41 : reg::addr::WDTCSR; }
     // The backing store is sized for the largest supported AVR5. The 328P
     // must not expose the extra 512 bytes or the 32U4-only I/O registers.
     bool data_address_valid(uint16_t ptr) const
@@ -596,6 +598,8 @@ struct atmega32u4_t
             tiny_adc_low_read = true;
             return data[ptr];
         }
+        if(is_tiny13a() && ptr == 0x41)
+            return ld_handle_wdtcsr(*this, ptr); // WDCE clears four cycles after it is set.
         if(is_tiny13a() && ptr == 0x25)
         {
             uint8_t value = data[ptr];
@@ -674,7 +678,7 @@ struct atmega32u4_t
             case 0x37: case 0x38: x &= RSTDISBL() ? 0x3f : 0x1f; break; // DDRB / PORTB
             case 0x3c: st_handle_tiny13a_eecr(*this, ptr, x); return;
             case 0x3e: x &= 0x3f; break; // EEARL
-            case 0x41: x &= 0x7f; break; // WDTCR; WDIF is not synthesized without a WDT model.
+            case 0x41: st_handle_wdtcsr(*this, ptr, x); return; // WDTCR, timed sequence.
             case 0x45: x &= 0x03; break; // PRR
             case 0x46: st_handle_clkpr(*this, ptr, x); return;
             case 0x48:
@@ -684,7 +688,28 @@ struct atmega32u4_t
             case 0x4f: x &= 0xf3; break; // TCCR0A
             case 0x50: x &= 0x03; break; // BODCR
             case 0x51: x &= 0x7f; break; // OSCCAL
-            case 0x53: x &= 0x0f; break; // TCCR0B; force-compare strobes are not modelled.
+            case 0x52: // TCNT0: the write blocks the next timer clock's matches (11.5.2).
+                timer0.compare_block_next_tick = true;
+                break;
+            case 0x53: // TCCR0B
+            {
+                // 11.9.2: FOC0A/FOC0B force the compare output in normal and
+                // CTC mode only, without the flag or the counter clear; they
+                // read as zero.
+                const uint8_t wgm = uint8_t((data[0x4f] & 3) | ((x >> 1) & 4));
+                if(wgm == 0 || wgm == 2)
+                {
+                    auto force = [](bool& output, uint8_t com) {
+                        if(com == 1) output = !output;
+                        else if(com == 2) output = false;
+                        else if(com == 3) output = true;
+                    };
+                    if(x & 0x80) force(timer0.ocA, (data[0x4f] >> 6) & 3);
+                    if(x & 0x40) force(timer0.ocB, (data[0x4f] >> 4) & 3);
+                }
+                x &= 0x0f;
+                break;
+            }
             case 0x54: data[ptr] &= x & 0x0f; return; // MCUSR flags are write-zero-to-clear.
             case 0x55: x &= 0x7b; break; // MCUCR
             case 0x57: st_handle_spmcsr(*this, ptr, x); return;
@@ -1287,6 +1312,8 @@ struct atmega32u4_t
     // ATtiny13A's ADC and EEPROM use different register addresses and timing
     // from the larger AVR profiles, so their small state machines are kept
     // separate from the shared peripheral models.
+    // ATtiny13A pad levels before the PINB synchronizer (8126 10.2.4).
+    uint8_t tiny_pad_levels = 0;
     bool tiny_adc_busy = false;
     bool tiny_adc_sampled = false;
     bool tiny_adc_first = true;

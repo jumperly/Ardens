@@ -295,6 +295,7 @@ struct Avr {
             pending = ready = NONE;
             cpu.jumperly_blocked = false;
             cpu.data[0x36] = 0;
+            cpu.tiny_pad_levels = 0;
             cpu.data[0x37] = 0;
             cpu.data[0x38] = 0;
             cpu.data[0x5d] = 0x9f;
@@ -435,18 +436,38 @@ struct Avr {
             if(high) pinb |= mask;
         }
 
-        const uint8_t old = cpu.data[0x36];
-        cpu.data[0x36] = pinb;
+        // Pin change and INT0 logic see the pad. PINB is the synchronizer
+        // output, one system clock behind it (DS40002307A 10.2.4): an
+        // OUT/SBI changes the pad at the end of its instruction, so the IN
+        // right after it still reads the previous sample, as does a level a
+        // circuit returns in reply to that pad change.
+        const uint8_t old = cpu.tiny_pad_levels;
+        cpu.tiny_pad_levels = pinb;
+        if(pin_sync_pending[0] && cpu.cycle_count >= pin_sync_due[0]) {
+            pin_sync_sample[0] = pin_sync_target[0];
+            pin_sync_pending[0] = false;
+        }
+        if(pinb != pin_sync_target[0]) {
+            pin_sync_target[0] = pinb;
+            pin_sync_due[0] = cpu.cycle_count + 1;
+            pin_sync_pending[0] = true;
+        }
+        cpu.data[0x36] = pin_sync_sample[0];
         uint8_t pcmsk = cpu.data[0x35];
         if(!cpu.RSTDISBL()) pcmsk &= ~0x20;
         if((old ^ pinb) & pcmsk) cpu.data[0x5a] |= 0x20;
 
+        // INTF0 is always cleared in the low-level mode, whose request is the
+        // live pin level (check_all_interrupts). Edges are sampled by clkI/O,
+        // which ADC Noise Reduction and Power-down stop (8126 9.2, 9.3.3).
         const uint8_t sense = cpu.data[0x55] & 3;
         const bool int0_changed = ((old ^ pinb) & 0x02) != 0;
-        if((sense == 0 && !(pinb & 0x02)) ||
-           (int0_changed && (sense == 1 ||
+        if(sense == 0)
+            cpu.data[0x5a] &= uint8_t(~0x40);
+        else if(int0_changed && !(cpu.sleep328p && cpu.sleep328p_mode != 0) &&
+           (sense == 1 ||
             (sense == 2 && (old & 0x02) && !(pinb & 0x02)) ||
-            (sense == 3 && !(old & 0x02) && (pinb & 0x02)))))
+            (sense == 3 && !(old & 0x02) && (pinb & 0x02))))
             cpu.data[0x5a] |= 0x40;
     }
     bool uart_power_reduced(unsigned port) const {
@@ -1098,7 +1119,8 @@ struct Avr {
             if(com == 1 && gpio == 0 && (wgm == 0 || wgm == 2 || wgm == 7))
                 return {clock / (2.0 * divider * (fast ? top + 1.0 : phase ? 2.0 * top : top + 1.0)), 0.5};
             if(com < 2 || (!fast && !phase)) return {};
-            const double compare = gpio == 0 ? cpu.data[0x56] : cpu.data[0x49];
+            // The compare values in use: PWM modes double buffer OCR0x.
+            const double compare = gpio == 0 ? cpu.timer0.ocrNa : cpu.timer0.ocrNb;
             const double duty = phase ? compare / top : (compare + 1.0) / (top + 1.0);
             return {clock / (divider * (phase ? 2.0 * top : top + 1.0)),
                 std::clamp(com == 3 ? 1.0 - duty : duty, 0.0, 1.0)};

@@ -122,7 +122,9 @@ void atmega32u4_t::st_handle_wdtcsr(
     {
         cpu.update_watchdog();
         uint8_t old = cpu.data[ptr];
-        uint8_t v = (old & 0x2f) | (x & 0x40) | (old & ~x & 0x80);
+        // Only clearing WDE and changing WDP need the timed sequence: WDE
+        // and WDIE may be set by any write (7810D 10.9.2, 8126 8.4).
+        uint8_t v = (old & 0x2f) | (x & 0x48) | (old & ~x & 0x80);
         if((x & 0x18) == 0x18)
         {
             cpu.watchdog_unlock_until = cpu.cycle_count + 4;
@@ -175,8 +177,14 @@ void atmega32u4_t::st_handle_clkpr(atmega32u4_t& c, uint16_t p, uint8_t x)
         }
         else if(c.clkpr_unlock_until && c.cycle_count <= c.clkpr_unlock_until)
         {
+            // The watchdog runs from its own 128 kHz oscillator: account the
+            // elapsed CPU cycles at the old prescaler before switching.
+            c.update_watchdog();
             c.data[p] = x & 0x0f;
             c.clkpr_unlock_until = 0;
+            c.watchdog_next_cycle = c.cycle_count +
+                (c.watchdog_divider - c.watchdog_divider_cycle + c.clock_divider() - 1) / c.clock_divider();
+            c.peripheral_queue.reschedule(c.watchdog_next_cycle, PQ_WATCHDOG);
         }
         return;
     }
@@ -209,7 +217,7 @@ void atmega32u4_t::st_handle_clkpr(atmega32u4_t& c, uint16_t p, uint8_t x)
 
 void atmega32u4_t::update_watchdog_prescaler()
 {
-    uint8_t wdp = data[reg::addr::WDTCSR];
+    uint8_t wdp = data[watchdog_csr_addr()];
     wdp = (wdp &
         (reg::bit::WDTCSR::WDP0 |
          reg::bit::WDTCSR::WDP1 |
@@ -217,8 +225,9 @@ void atmega32u4_t::update_watchdog_prescaler()
         ((wdp & reg::bit::WDTCSR::WDP3) >> 2);
     if(wdp > 9) wdp = 9;
 
-    // 128 kHz osc divider
-    watchdog_divider = (16000000 / 128000) << (wdp + 11);
+    // 128 kHz osc divider, in cycles of the undivided system clock: 16 MHz
+    // crystal, or the ATtiny13A's 9.6 MHz RC oscillator.
+    watchdog_divider = ((is_tiny13a() ? 9600000 : 16000000) / 128000) << (wdp + 11);
 }
 
 void atmega32u4_t::update_watchdog()
@@ -231,17 +240,18 @@ void atmega32u4_t::update_watchdog()
     if(wdt_hits != 0)
     {
         // watchdog timeout
-        uint8_t csr = data[reg::addr::WDTCSR];
+        const uint16_t csr_addr = watchdog_csr_addr();
+        uint8_t csr = data[csr_addr];
         if((csr & reg::bit::WDTCSR::WDIE) &&
             !((!is_32u4() || jumperly_owner) && (csr & 0xc8) == 0xc8))
         {
             // interrupt
-            data[reg::addr::WDTCSR] |= reg::bit::WDTCSR::WDIF;
+            data[csr_addr] |= reg::bit::WDTCSR::WDIF;
             schedule_interrupt_check();
             if((csr & reg::bit::WDTCSR::WDE) && is_32u4() && !jumperly_owner)
             {
                 // if also system reset, disable interrupt
-                data[reg::addr::WDTCSR] &= ~reg::bit::WDTCSR::WDIE;
+                data[csr_addr] &= ~reg::bit::WDTCSR::WDIE;
             }
         }
         else if(csr & reg::bit::WDTCSR::WDE)
@@ -253,7 +263,7 @@ void atmega32u4_t::update_watchdog()
             if(!is_32u4() || jumperly_owner)
             {
                 data[reg::addr::MCUSR] |= old_reset_flags & reset_cause_mask();
-                data[reg::addr::WDTCSR] |= reg::bit::WDTCSR::WDE;
+                data[csr_addr] |= reg::bit::WDTCSR::WDE;
             }
             return;
         }
@@ -467,26 +477,36 @@ void atmega32u4_t::update_tiny13a_eeprom()
 
 void atmega32u4_t::update_tiny13a_timer(uint32_t cycles)
 {
+    // Timer/Counter0 of the ATtiny13A, DS40002307A section 11.
     const uint8_t tccra = data[0x4f];
     const uint8_t tccrb = data[0x53];
     const uint8_t wgm = uint8_t((tccra & 3) | ((tccrb >> 1) & 4));
     const uint8_t cs = tccrb & 7;
     static constexpr uint16_t dividers[] = { 0, 1, 8, 64, 256, 1024, 0, 0 };
     uint32_t divider = dividers[cs];
-    const uint8_t sleep_mode = (data[0x55] >> 3) & 3;
+    // clkI/O stops in ADC Noise Reduction and Power-down, not while the CPU
+    // only waits out an interrupt response.
     if((data[0x45] & 0x02) || (data[0x48] & 0x80) ||
-       (!active && sleep_mode != 0) || wgm == 4 || wgm == 6)
+       (sleep328p && sleep328p_mode != 0) || wgm == 4 || wgm == 6)
         divider = 0;
 
     const bool fast_pwm = wgm == 3 || wgm == 7;
     const bool phase_correct = wgm == 1 || wgm == 5;
-    uint8_t top = (wgm == 2 || wgm == 5 || wgm == 7) ? data[0x56] : 0xff;
-    if(phase_correct && top == 0) top = 1;
+    // 11.5: OCR0x are double buffered in the PWM modes; normal and CTC mode
+    // compare with the written value at once.
+    if(!fast_pwm && !phase_correct)
+    {
+        timer0.ocrNa = data[0x56];
+        timer0.ocrNb = data[0x49];
+    }
+    auto top_value = [&]() -> uint8_t {
+        if(wgm != 2 && wgm != 5 && wgm != 7) return 0xff;
+        const uint8_t top = uint8_t(timer0.ocrNa);
+        return phase_correct && top == 0 ? 1 : top;
+    };
     timer0.divider = divider;
-    timer0.top = top;
+    timer0.top = top_value();
     timer0.tcnt = data[0x52];
-    timer0.ocrNa = data[0x56];
-    timer0.ocrNb = data[0x49];
     timer0.fast_pwm = fast_pwm;
     timer0.phase_correct = phase_correct;
     if(!phase_correct) timer0.count_down = false;
@@ -494,14 +514,30 @@ void atmega32u4_t::update_tiny13a_timer(uint32_t cycles)
 
     const uint8_t com_a = (tccra >> 6) & 3;
     const uint8_t com_b = (tccra >> 4) & 3;
+    // Normal and CTC mode (Tables 11-2 and 11-5): toggle, clear or set.
+    auto compare_output = [](bool& output, uint8_t com) {
+        if(com == 1) output = !output;
+        else if(com == 2) output = false;
+        else if(com == 3) output = true;
+    };
     for(uint32_t elapsed = 0; elapsed < cycles; ++elapsed)
     {
         if(++tiny_timer_prescaler_cycle < divider) continue;
         tiny_timer_prescaler_cycle -= divider;
         const uint8_t current = data[0x52];
-        const bool counting_down = timer0.count_down;
-        uint8_t next = current;
-        bool bottom = false;
+        const uint8_t top = top_value();
+        // 11.5.2: a TCNT0 write blocks the compare matches of the next
+        // timer clock.
+        const bool blocked = timer0.compare_block_next_tick;
+        timer0.compare_block_next_tick = false;
+        // 11.5, Figures 11-10 and 11-11: TCNT0 equal to OCR0x sets the flag
+        // at the next timer clock, the one that leaves the compare value.
+        const bool match_a = !blocked && current == timer0.ocrNa;
+        const bool match_b = !blocked && current == timer0.ocrNb;
+        uint8_t next = uint8_t(current + 1);
+        bool tov = false;
+        bool top_to_bottom = false; // fast PWM, 11.7.3
+        bool top_turn = false;      // phase correct PWM, 11.7.4
         if(phase_correct)
         {
             if(timer0.count_down)
@@ -517,80 +553,113 @@ void atmega32u4_t::update_tiny13a_timer(uint32_t cycles)
                     if(next == 0)
                     {
                         timer0.count_down = false;
-                        bottom = true;
+                        tov = true;
                     }
                 }
             }
             else if(current >= top)
             {
-            if(top <= 1)
+                top_turn = true;
+                if(top <= 1)
+                {
+                    next = 0;
+                    tov = true;
+                }
+                else
+                {
+                    timer0.count_down = true;
+                    next = uint8_t(top - 1);
+                }
+            }
+        }
+        else if(fast_pwm)
+        {
+            // TOP is held one timer clock, then the counter clears; above
+            // TOP it runs to MAX and wraps without the TOP events.
+            if(current == top)
             {
-                timer0.count_down = false;
                 next = 0;
-                bottom = true;
+                tov = true;
+                top_to_bottom = true;
             }
-            else
-            {
-                timer0.count_down = true;
-                next = uint8_t(top - 1);
-            }
-            }
-            else next = uint8_t(current + 1);
         }
-        else if((wgm == 2 && current >= top) ||
-                ((wgm == 3 || wgm == 7) && current >= top) ||
-                (wgm != 2 && wgm != 3 && wgm != 7 && current == 0xff))
+        else if(wgm == 2)
         {
-            next = 0;
-            bottom = wgm != 2;
+            // 11.7.2: the compare match clears the counter; a match it
+            // missed lets it count to MAX and wrap.
+            if(match_a || current == 0xff) next = 0;
+            tov = current == 0xff;
         }
-        else next = uint8_t(current + 1);
+        else tov = current == 0xff;
 
-        const bool compare_a = next == data[0x56];
-        const bool compare_b = next == data[0x49];
-        if(compare_a) data[0x58] |= 0x04;
-        if(compare_b) data[0x58] |= 0x08;
-        if(bottom) data[0x58] |= 0x02;
+        if(match_a) data[0x58] |= 0x04;
+        if(match_b) data[0x58] |= 0x08;
+        if(tov) data[0x58] |= 0x02;
 
-        auto update_output = [](bool& output, uint8_t com, bool compare,
-            bool bottom_event, bool pwm, bool phase, bool down, bool toggle_a)
+        if(!fast_pwm && !phase_correct)
         {
-            if(!com) return;
-            if(!pwm)
-            {
-                if(compare)
+            if(match_a) compare_output(timer0.ocA, com_a);
+            if(match_b) compare_output(timer0.ocB, com_b);
+        }
+        else if(fast_pwm)
+        {
+            // 11.7.3: the non-inverting output clears on the compare match
+            // and sets at TOP to BOTTOM; with OCR0x equal to TOP the TOP
+            // action wins (Table 11-3 note). COM0A = 1 toggles OC0A when
+            // WGM02 is set; COM0B = 1 is reserved.
+            auto fast_output = [&](bool& output, uint8_t com, bool match, bool toggle) {
+                if(com == 1)
                 {
-                    if(com == 1) output = !output;
-                    else output = com == 3;
+                    if(toggle && match) output = !output;
+                    return;
                 }
-            }
-            else if(phase)
+                if(com == 0) return;
+                if(match) output = com == 3;
+                if(top_to_bottom) output = com == 2;
+            };
+            fast_output(timer0.ocA, com_a, match_a, wgm == 7);
+            fast_output(timer0.ocB, com_b, match_b, false);
+            // Figure 11-6: OCR0x update at TOP to BOTTOM.
+            if(top_to_bottom)
             {
-                if(bottom_event)
+                timer0.ocrNa = data[0x56];
+                timer0.ocrNb = data[0x49];
+            }
+        }
+        else
+        {
+            // 11.7.4: the non-inverting output clears on the up-counting
+            // compare match and sets on the down-counting one. Leaving TOP
+            // the output takes the up-counting result, or the down-counting
+            // one when OCR0x is TOP (Table 11-4 note), so it stays
+            // symmetric around BOTTOM.
+            const bool down_step = next < current;
+            auto phase_output = [&](bool& output, uint8_t com, bool match, bool toggle,
+                uint32_t ocr) {
+                if(com == 1)
                 {
-                    if(com == 2) output = true;
-                    else if(com == 3) output = false;
+                    if(toggle && match) output = !output;
+                    return;
                 }
-                else if(compare && com >= 2) output = com == 2 ? down : !down;
-            }
-            else if(bottom_event)
+                if(com == 0) return;
+                const bool up_result = com == 3;
+                const bool down_result = com == 2;
+                if(match) output = down_step ? down_result : up_result;
+                if(top_turn) output = ocr >= top ? down_result : up_result;
+            };
+            phase_output(timer0.ocA, com_a, match_a, wgm == 5, timer0.ocrNa);
+            phase_output(timer0.ocB, com_b, match_b, false, timer0.ocrNb);
+            // Figure 11-7: OCR0x update when the counter reaches TOP, so
+            // leaving TOP already compares with the new value.
+            if(!timer0.count_down && !top_turn && next >= top)
             {
-                if(com == 2) output = true;
-                else if(com == 3) output = false;
+                timer0.ocrNa = data[0x56];
+                timer0.ocrNb = data[0x49];
             }
-            else if(compare)
-            {
-                if(com == 2) output = false;
-                else if(com == 3) output = true;
-                else if(com == 1 && toggle_a) output = !output;
-            }
-        };
-        update_output(timer0.ocA, com_a, compare_a, bottom, fast_pwm || phase_correct,
-            phase_correct, counting_down, wgm == 0 || wgm == 2 || wgm == 7);
-        update_output(timer0.ocB, com_b, compare_b, bottom, fast_pwm || phase_correct,
-            phase_correct, counting_down, false);
+        }
         data[0x52] = next;
     }
+    timer0.top = top_value();
     timer0.tcnt = data[0x52];
 }
 
@@ -740,6 +809,14 @@ void atmega32u4_t::enter_sleep328p()
 void atmega32u4_t::leave_sleep328p()
 {
     if(!sleep328p) return;
+    if(is_tiny13a())
+    {
+        // Timer0 stops with clkI/O in update_tiny13a_timer; the ADC and the
+        // EEPROM keep their own deadlines, so nothing is shifted.
+        sleep328p = false;
+        sleep328p_mode = 0;
+        return;
+    }
     update_sync_timers();
     if(is_32u4()) update_timer4();
     uint64_t elapsed = cycle_count - sleep328p_start_cycle;
@@ -768,6 +845,15 @@ void atmega32u4_t::leave_sleep328p()
 bool atmega32u4_t::sleep328p_wake_allowed(uint8_t vector) const
 {
     if(!sleep328p || sleep328p_mode == 0) return true;
+    if(is_tiny13a())
+    {
+        // 8126 Table 7-1: ADC Noise Reduction and Power-down wake on the INT0
+        // low level, a pin change and the watchdog; ADC Noise Reduction also
+        // on EEPROM ready and ADC conversion complete. INT0 edges need clkI/O.
+        if(vector == 1) return (data[0x55] & 3) == 0;
+        if(vector == 2 || vector == 8) return true;
+        return sleep328p_mode == 1 && (vector == 4 || vector == 9);
+    }
     if(is_2560())
     {
         if(vector >= 2 && vector <= 16 && !(vector & 1))
@@ -883,9 +969,10 @@ ARDENS_FORCEINLINE void atmega32u4_t::check_all_interrupts()
         auto& gifr = data[0x5a];
         const uint8_t gimsk = data[0x5b];
         const uint8_t mcucr = data[0x55];
-        const uint8_t pinb = data[0x36];
+        // The INT0 low level is detected asynchronously (9.2): the pad, not
+        // the synchronized PINB.
         uint8_t int0 = gifr & 0x40;
-        if(!(mcucr & 3) && !(pinb & 0x02)) int0 = 0x40;
+        if(!(mcucr & 3) && !(tiny_pad_levels & 0x02)) int0 = 0x40;
         if(check_interrupt(1, (gimsk & 0x40) ? int0 : 0, gifr)) return;
         if(check_interrupt(2, (gimsk & 0x20) ? gifr & 0x20 : 0, gifr)) return;
 
@@ -905,8 +992,14 @@ ARDENS_FORCEINLINE void atmega32u4_t::check_all_interrupts()
         if(check_interrupt(6, tifr0 & timsk0 & 0x04, tifr0)) return;
         if(check_interrupt(7, tifr0 & timsk0 & 0x08, tifr0)) return;
 
+        // WDTIF with WDTIE; in Interrupt and System Reset mode the vector
+        // also clears WDTIE, so the next time-out resets (8126 8.5.2).
         auto& wdtcr = data[0x41];
-        if(check_interrupt(8, wdtcr & 0xc0, wdtcr)) return;
+        if(check_interrupt(8, (wdtcr & 0x40) ? (wdtcr & 0x80) : 0, wdtcr))
+        {
+            if((wdtcr & 0x08) && !(wdtcr & 0x80)) wdtcr &= ~0x40;
+            return;
+        }
         auto& adcsra = data[0x26];
         if((adcsra & 0x18) == 0x18)
             check_interrupt(9, 0x10, adcsra);
@@ -1208,6 +1301,7 @@ bool atmega32u4_t::advance_peripherals()
             {
             case PQ_ADC: update_tiny13a_adc(); break;
             case PQ_EEPROM: update_tiny13a_eeprom(); break;
+            case PQ_WATCHDOG: update_watchdog(); break;
             case PQ_SPM:
                 spm_op = SPM_OP_NONE;
                 spm_busy = false;

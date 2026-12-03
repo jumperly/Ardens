@@ -306,6 +306,12 @@ void atmega32u4_t::soft_reset(bool power_on)
         data[0x46] = CKDIV8() ? 3 : 0;
         data[0x51] = 0x6d; // Nominal 9.6 MHz RC calibration; per-die trim is unavailable.
         data[0x57] = 0;
+        // The watchdog counter restarts at the reset; it times out only with
+        // WDE or WDTIE set (a watchdog reset leaves WDE forced by WDRF).
+        update_watchdog_prescaler();
+        watchdog_next_cycle = cycle_count +
+            (watchdog_divider + clock_divider() - 1) / clock_divider();
+        peripheral_queue.schedule(watchdog_next_cycle, PQ_WATCHDOG);
         if(jumperly_reset) jumperly_reset(*this);
         return;
     }

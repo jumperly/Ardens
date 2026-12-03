@@ -196,14 +196,11 @@ uint32_t instr_unknown(atmega32u4_t& cpu, avr_instr_t i)
 uint32_t instr_wdr(atmega32u4_t& cpu, avr_instr_t i)
 {
     (void)i;
-    if(!cpu.is_tiny13a())
-    {
-        cpu.watchdog_divider_cycle = 0;
-        cpu.watchdog_prev_cycle = cpu.cycle_count;
-        cpu.watchdog_next_cycle = cpu.cycle_count +
-            (cpu.watchdog_divider + cpu.clock_divider() - 1) / cpu.clock_divider();
-        cpu.peripheral_queue.reschedule(cpu.watchdog_next_cycle, PQ_WATCHDOG);
-    }
+    cpu.watchdog_divider_cycle = 0;
+    cpu.watchdog_prev_cycle = cpu.cycle_count;
+    cpu.watchdog_next_cycle = cpu.cycle_count +
+        (cpu.watchdog_divider + cpu.clock_divider() - 1) / cpu.clock_divider();
+    cpu.peripheral_queue.reschedule(cpu.watchdog_next_cycle, PQ_WATCHDOG);
     cpu.pc += 1;
     return 1;
 }
@@ -1086,15 +1083,24 @@ ARDENS_FORCEINLINE static void write_io_bit(atmega32u4_t& cpu, avr_instr_t i, bo
     // the shared AVR5 profiles. PINx is write-one-to-toggle and TIFR5 is
     // write-one-to-clear, so SBI/CBI must write only the selected bit just
     // like the other PINx/TIFR registers below (never read-modify-write).
-    if((cpu.is_tiny13a() && (data_addr == 0x36 || data_addr == 0x58 || data_addr == 0x5a)) ||
-       (cpu.is_2560() && (data_addr == reg::addr::PINA ||
-        data_addr == reg::addr::PING || data_addr == reg::addr::TIFR5)))
+    if(cpu.is_2560() && (data_addr == reg::addr::PINA ||
+        data_addr == reg::addr::PING || data_addr == reg::addr::TIFR5))
     {
         cpu.st_ior<merged>(i.dst, set ? i.src : 0);
         return;
     }
-    if(cpu.is_tiny13a() && (i.dst + 32 == 0x26 || i.dst + 32 == 0x28))
+    if(cpu.is_tiny13a())
     {
+        // The ATtiny13A's bit-accessible I/O (0x00-0x1F) has its own map:
+        // the ATmega flag/PIN addresses below are its ADCSRB, ADCSRA, PCMSK,
+        // PINB, DDRB, PORTB and EECR. SBI/CBI change only the specified bit
+        // (8126 5.4); on PINB that bit toggles PORTB. ADCSRA and ACSR keep
+        // the read-modify-write their flag notes describe (ADIF, ACI).
+        if(data_addr == 0x36)
+        {
+            cpu.st_ior<merged>(i.dst, set ? i.src : 0);
+            return;
+        }
         uint8_t x = cpu.ld_ior<merged>(i.dst);
         cpu.st_ior<merged>(i.dst, set ? x | i.src : x & ~i.src);
         return;
@@ -1331,15 +1337,29 @@ uint32_t instr_sleep(atmega32u4_t& cpu, avr_instr_t i)
 {
     if(cpu.is_tiny13a())
     {
-        if(cpu.data[0x55] & 0x20)
+        // SE in MCUCR; SM[1:0] = 11 is reserved and, as the reserved modes
+        // of the ATmega profiles, does not sleep.
+        const uint8_t mode = (cpu.data[0x55] >> 3) & 3;
+        if((cpu.data[0x55] & 0x20) && mode != 3)
         {
-            cpu.active = false; // SE in MCUCR.
-            if(((cpu.data[0x55] >> 3) & 3) >= 2 && cpu.tiny_adc_busy)
+            cpu.active = false;
+            cpu.sleep328p = true;
+            cpu.sleep328p_mode = mode;
+            cpu.sleep328p_start_cycle = cpu.cycle_count;
+            if(mode == 2 && cpu.tiny_adc_busy)
             {
                 cpu.tiny_adc_busy = false;
                 cpu.tiny_adc_sampled = false;
                 cpu.data[0x26] &= ~0x40;
                 cpu.peripheral_queue.reschedule(UINT64_MAX, PQ_ADC);
+            }
+            else if(mode <= 1 && (cpu.data[0x26] & 0x80) && !cpu.tiny_adc_busy)
+            {
+                // Idle and ADC Noise Reduction start a conversion of an
+                // enabled ADC on entry (8126 7.1.1, 7.1.2).
+                cpu.data[0x26] |= 0x40;
+                cpu.start_tiny13a_adc();
+                if(!cpu.tiny_adc_busy) cpu.data[0x26] &= ~0x40;
             }
         }
     }
