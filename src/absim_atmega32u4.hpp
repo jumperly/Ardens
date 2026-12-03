@@ -800,7 +800,9 @@ void atmega32u4_t::enter_sleep328p()
     update_sync_timers();
     if(is_32u4()) update_timer4();
     active = false;
-    if((!is_32u4() || jumperly_adc) && (is_2560() ? mode == 1 : mode <= 1) &&
+    // Idle and ADC Noise Reduction start a conversion of the enabled ADC
+    // (DS40002211A 11.2, 11.4, 26.6; the 7766J noise canceler names Idle too).
+    if((!is_32u4() || jumperly_adc) && mode <= 1 &&
        (data[reg::addr::ADCSRA] & 0x80) && !adc_busy)
         adc328p_start(false);
     schedule_interrupt_check();
