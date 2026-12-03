@@ -1360,7 +1360,10 @@ void atmega32u4_t::update_usb()
         // USB_GEN_vect uses SOFI to age RX/TX LED pulses and release the
         // active-low PORTB0/PORTD5 outputs after their 100 ms hold time.
         // Without the flag the firmware leaves both LEDs lit after DDR init.
-        if(usb_link_active(*this))
+        // Power-down, Power-save, Standby and Extended Standby halt every
+        // generated clock, the USB one included (7766J 7.3-7.6): a frame that
+        // passes while the chip sleeps there latches no SOFI.
+        if(usb_link_active(*this) && !(sleep328p && sleep328p_mode >= 2))
         {
             data[reg::addr::UDINT] |= reg::bit::UDINT::SOFI;
             if(data[reg::addr::UDIEN] & reg::bit::UDIEN::SOFE)

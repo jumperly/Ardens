@@ -807,8 +807,18 @@ bool atmega32u4_t::sleep328p_wake_allowed(uint8_t vector) const
             default: return false;
             }
         }
-        if(vector == 18 || vector == 24 || vector == 20)
+        if(vector == 18 || vector == 24)
             return true;
+        if(vector == 20)
+        {
+            // USB General wakes the deeper modes only by its asynchronous
+            // sources, VBUSTI and WAKEUPI (7766J Table 7-1, note 3); start of
+            // frame, end of reset and the other synchronous ones wake Idle only.
+            return (data[reg::addr::USBINT] & data[reg::addr::USBCON] &
+                    reg::bit::USBINT::VBUSTI) != 0 ||
+                (data[reg::addr::UDINT] & data[reg::addr::UDIEN] &
+                    reg::bit::UDINT::WAKEUPI) != 0;
+        }
         // ADC Noise Reduction retains ADC and EEPROM/SPM ready wake sources.
         return sleep328p_mode == 1 && (vector == 58 || vector == 60);
     }
