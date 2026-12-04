@@ -597,7 +597,7 @@ test('ATtiny13A detects a masked pin change and enters PCINT vector 2', async ()
 
 // ATtiny13A I/O space addresses (DS40002307A register summary).
 const T13 = { ADCSRB: 0x03, DIDR0: 0x14, TCCR0A: 0x2f, PINB: 0x16, DDRB: 0x17, PORTB: 0x18, PCMSK: 0x15,
-  WDTCR: 0x21, TCNT0: 0x32, TCCR0B: 0x33, MCUSR: 0x34, OCR0A: 0x36, TIFR0: 0x38 };
+  WDTCR: 0x21, CLKPR: 0x26, TCNT0: 0x32, TCCR0B: 0x33, MCUSR: 0x34, OCR0A: 0x36, TIFR0: 0x38 };
 const ldi = (d, k) => 0xe000 | ((k & 0xf0) << 4) | ((d - 16) << 4) | (k & 0x0f);
 const out = (io, r) => 0xb800 | ((io & 0x30) << 5) | (r << 4) | (io & 0x0f);
 const inp = (d, io) => 0xb000 | ((io & 0x30) << 5) | (d << 4) | (io & 0x0f);
@@ -990,6 +990,26 @@ test('ATtiny85 CLKPR: the timed sequence selects the prescaler', async () => {
     assert.equal(e.avr_clock_hz(a), 1000000);
   });
 });
+
+for (const [chip, withChip, io] of [['ATtiny13A', withTiny, T13], ['ATtiny85', withTiny85, T85]]) {
+  test(`${chip} CLKPR: rewriting CLKPCE neither extends nor clears the window`, async () => {
+    // 2586Q 6.5.2 (p. 32), DS40002307A 6.4.2 (p. 33): CLKPCE clears four cycles after it is written,
+    // and rewriting it within that time neither extends the time-out nor clears the bit. LDI, OUT,
+    // IN and NOP take one cycle (2586Q 24, p. 202-203): CLKPCE is written at cycle 0 and again at 2,
+    // CLKPR is read at 3, and CLKPS = 0 comes at 6, outside the first window but inside the four
+    // cycles after the rewrite. The factory divider 8 stays.
+    await withChip([
+      ldi(16, 0x80), ldi(17, 0), out(io.CLKPR, 16), NOP, out(io.CLKPR, 16), inp(18, io.CLKPR), NOP, NOP,
+      out(io.CLKPR, 17), inp(19, io.CLKPR), sbi(io.DDRB, 0), LOOP,
+    ], (e, a) => {
+      settle(e, a);
+      assert.equal(e.avr_gpio_state(a, 0), 1);
+      assert.equal(e.avr_data_read(a, 18), 0x83);
+      assert.equal(e.avr_data_read(a, 19), 0x03);
+      assert.equal(e.avr_clock_divider(a), 8);
+    });
+  });
+}
 
 test('ATtiny85 port B: DDRB, PORTB, PUD, the PINB synchronizer and PINB toggling', async () => {
   // 2586Q 10.2.1-10.2.4 (p. 54-55), Table 10-1: PORTB0 = 1 with DDB0 = 0 is a pull-up; PUD (MCUCR

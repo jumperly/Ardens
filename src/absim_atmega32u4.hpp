@@ -171,12 +171,16 @@ void atmega32u4_t::st_handle_clkpr(atmega32u4_t& c, uint16_t p, uint8_t x)
 {
     if(c.is_tiny())
     {
+        const bool unlocked = c.clkpr_unlock_until && c.cycle_count <= c.clkpr_unlock_until;
         if(x == 0x80)
         {
+            // Rewriting CLKPCE inside its four cycles neither extends the
+            // time-out nor clears the bit (2586Q 6.5.2, DS40002307A 6.4.2).
+            if(unlocked) return;
             c.clkpr_unlock_until = c.cycle_count + 4;
             c.data[p] = 0x80 | (c.data[p] & 0x0f);
         }
-        else if(c.clkpr_unlock_until && c.cycle_count <= c.clkpr_unlock_until)
+        else if(unlocked)
         {
             // The watchdog runs from its own 128 kHz oscillator: account the
             // elapsed CPU cycles at the old prescaler before switching.
