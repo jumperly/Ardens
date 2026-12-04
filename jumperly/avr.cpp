@@ -323,6 +323,9 @@ struct Avr {
             cpu.serial_bytes.clear();
             usb_rx.clear();
             refresh_tiny_inputs();
+            // A T0 level that held through the reset is no edge (2586Q
+            // 11.3.3, p. 67: a stable T0 gives no false clock pulse).
+            cpu.tiny_t0_sync = (cpu.tiny_pad_levels & t.t0_bit) ? 7 : 0;
             (void)notify_host;
             return;
         }
@@ -1129,7 +1132,7 @@ struct Avr {
             const uint32_t divider = cpu.timer0.divider;
             const uint32_t top = cpu.timer0.top;
             if(!divider) return {};
-            const double clock = double(t.oscillator_hz) / cpu.clock_divider();
+            const double clock = double(cpu.source_clock_hz()) / cpu.clock_divider();
             const bool fast = wgm == 3 || wgm == 7;
             const bool phase = wgm == 1 || wgm == 5;
             if(com == 1 && gpio == 0 && (wgm == 0 || wgm == 2 || wgm == 7))
@@ -1554,7 +1557,7 @@ uint32_t avr_signature_byte(Avr* a, uint32_t index) {
 }
 uint32_t avr_clock_divider(Avr* a) { return a->cpu.clock_divider(); }
 uint32_t avr_clock_hz(Avr* a) {
-    return (a->cpu.is_tiny() ? a->cpu.tiny().oscillator_hz : 16000000u) / a->cpu.clock_divider();
+    return a->cpu.source_clock_hz() / a->cpu.clock_divider();
 }
 uint32_t avr_data_address_valid(Avr* a, uint32_t address) {
     return address <= 0xffff && a->cpu.data_address_valid(uint16_t(address)) ? 1u : 0u;

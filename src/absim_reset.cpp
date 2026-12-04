@@ -273,6 +273,7 @@ void atmega32u4_t::soft_reset(bool power_on)
         timer2 = {};
         timer2_prescaler_cycle = 0;
         tiny_timer_prescaler_cycle = 0;
+        tiny_t0_sync = 0;
 
         tiny_adc_busy = false;
         tiny_adc_sampled = false;

@@ -1338,8 +1338,8 @@ uint32_t instr_sleep(atmega32u4_t& cpu, avr_instr_t i)
 {
     if(cpu.is_tiny())
     {
-        // SE in MCUCR; SM[1:0] = 11 is reserved and, as the reserved modes
-        // of the ATmega profiles, does not sleep.
+        // SE in MCUCR; SM[1:0] = 11 is reserved (2586Q Table 7-2, p. 38)
+        // and, as the reserved modes of the ATmega profiles, does not sleep.
         const tiny_regs_t& t = cpu.tiny();
         const uint8_t mode = (cpu.data[t.mcucr] >> 3) & 3;
         if((cpu.data[t.mcucr] & 0x20) && mode != 3)
@@ -1358,7 +1358,7 @@ uint32_t instr_sleep(atmega32u4_t& cpu, avr_instr_t i)
             else if(mode <= 1 && (cpu.data[t.adcsra] & 0x80) && !cpu.tiny_adc_busy)
             {
                 // Idle and ADC Noise Reduction start a conversion of an
-                // enabled ADC on entry (8126 7.1.1, 7.1.2).
+                // enabled ADC on entry (8126 and 2586Q 7.1.1-7.1.2, p. 34-35).
                 cpu.data[t.adcsra] |= 0x40;
                 cpu.start_tiny_adc();
                 if(!cpu.tiny_adc_busy) cpu.data[t.adcsra] &= ~0x40;

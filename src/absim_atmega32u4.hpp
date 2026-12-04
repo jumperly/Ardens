@@ -230,9 +230,11 @@ void atmega32u4_t::update_watchdog_prescaler()
         ((wdp & reg::bit::WDTCSR::WDP3) >> 2);
     if(wdp > 9) wdp = 9;
 
-    // 128 kHz osc divider, in cycles of the undivided system clock: 16 MHz
-    // crystal, or the tiny chip's oscillator (9.6 MHz or 8 MHz RC).
-    watchdog_divider = ((is_tiny() ? tiny().oscillator_hz : 16000000u) / 128000) << (wdp + 11);
+    // 2K << WDP periods of the 128 kHz watchdog oscillator (2586Q 8.4, p. 42;
+    // Table 8-3, p. 46), in cycles of the undivided system clock, so CLKPR
+    // does not change the time-out. Exact also at the 8 MHz RC, whose 62.5
+    // cycles per watchdog period do not divide evenly.
+    watchdog_divider = uint32_t((uint64_t(source_clock_hz()) << (wdp + 11)) / 128000u);
 }
 
 void atmega32u4_t::update_watchdog()
@@ -430,7 +432,7 @@ void atmega32u4_t::st_handle_tiny_eecr(
 {
     const tiny_regs_t& t = cpu.tiny();
     if((x & 1) && !(x & 2) && !cpu.tiny_eeprom_write_pending)
-        cpu.data[t.eedr] = cpu.eeprom[cpu.data[t.eearl] & t.eeprom_mask];
+        cpu.data[t.eedr] = cpu.eeprom[cpu.tiny_eeprom_address()];
 
     uint8_t value = x & 0x38; // EEPM[1:0] and EERIE.
     if(cpu.tiny_eeprom_master_enable_until > cpu.cycle_count)
@@ -448,12 +450,15 @@ void atmega32u4_t::st_handle_tiny_eecr(
        cpu.tiny_eeprom_master_enable_until &&
        cpu.cycle_count <= cpu.tiny_eeprom_master_enable_until)
     {
-        cpu.tiny_eeprom_pending_addr = uint8_t(cpu.data[t.eearl] & t.eeprom_mask);
+        cpu.tiny_eeprom_pending_addr = cpu.tiny_eeprom_address();
         cpu.tiny_eeprom_pending_data = cpu.data[t.eedr];
         cpu.tiny_eeprom_pending_mode = (x >> 4) & 3;
-        // 3.4 ms of the undivided clock (32640 cycles at 9.6 MHz).
+        // 3.4 ms (2586Q Table 5-1, p. 21; DS40002307A Table 5-1, p. 27) in
+        // CPU clocks: 4080 at the factory 1.2 MHz of the ATtiny13A, 3400 at
+        // the 1 MHz of the ATtiny85. The split erase or write modes take the
+        // same time here, not their 1.8 ms.
         cpu.tiny_eeprom_done_cycle = cpu.cycle_count +
-            std::max<uint32_t>(1, t.oscillator_hz / 10000u * 34u / cpu.clock_divider());
+            std::max<uint32_t>(1, cpu.source_clock_hz() / 10000u * 34u / cpu.clock_divider());
         cpu.tiny_eeprom_write_pending = true;
         cpu.tiny_eeprom_master_enable_until = 0;
         value = (value & ~0x04) | 0x02;
@@ -496,12 +501,33 @@ void atmega32u4_t::update_tiny_timer(uint32_t cycles)
     const uint8_t wgm = uint8_t((tccra & 3) | ((tccrb >> 1) & 4));
     const uint8_t cs = tccrb & 7;
     static constexpr uint16_t dividers[] = { 0, 1, 8, 64, 256, 1024, 0, 0 };
-    uint32_t divider = dividers[cs];
     // clkI/O stops in ADC Noise Reduction and Power-down, not while the CPU
-    // only waits out an interrupt response. GTCCR bit 7 is TSM.
-    if((data[t.prr] & t.prtim0) || (data[t.gtccr] & 0x80) ||
-       (sleep328p && sleep328p_mode != 0) || wgm == 4 || wgm == 6)
-        divider = 0;
+    // only waits out an interrupt response; PRTIM0 stops the module. TSM,
+    // GTCCR bit 7, halts the counter (2586Q 11.9.1, p. 77).
+    const bool clocked = !(data[t.prr] & t.prtim0) && !(sleep328p && sleep328p_mode != 0);
+    const bool counting = clocked && !(data[t.gtccr] & 0x80) && wgm != 4 && wgm != 6;
+    const uint32_t divider = counting ? dividers[cs] : 0;
+
+    // T0 pin sampling (2586Q 11.3.3 and Figure 11-2, p. 67): the pad passes
+    // a synchronizer and an edge detector clocked by clkI/O, and the counter
+    // moves three cycles after the edge, within the 2.5 to 3.5 the datasheet
+    // gives. The stages sample whatever CS0 selects, so selecting the
+    // external clock while T0 is stable gives no false clock pulse. CS0 =
+    // 110 counts falling and 111 rising edges, without the prescaler; T0
+    // counts also when PB2 is an output (Table 11-6, p. 80).
+    uint32_t t0_clocks = 0;
+    if(t.t0_bit && clocked)
+    {
+        const uint8_t level = (tiny_pad_levels & t.t0_bit) ? 7 : 0;
+        for(uint32_t n = 0; n < cycles && tiny_t0_sync != level; ++n)
+        {
+            const uint8_t next = uint8_t(((tiny_t0_sync << 1) | (level & 1)) & 7);
+            if(((next ^ tiny_t0_sync) & 4) && cs >= 6 && ((next & 4) != 0) == (cs == 7))
+                ++t0_clocks;
+            tiny_t0_sync = next;
+        }
+        if(!counting) t0_clocks = 0;
+    }
 
     const bool fast_pwm = wgm == 3 || wgm == 7;
     const bool phase_correct = wgm == 1 || wgm == 5;
@@ -523,7 +549,7 @@ void atmega32u4_t::update_tiny_timer(uint32_t cycles)
     timer0.fast_pwm = fast_pwm;
     timer0.phase_correct = phase_correct;
     if(!phase_correct) timer0.count_down = false;
-    if(!divider) return;
+    if(!divider && !t0_clocks) return;
 
     const uint8_t com_a = (tccra >> 6) & 3;
     const uint8_t com_b = (tccra >> 4) & 3;
@@ -533,10 +559,8 @@ void atmega32u4_t::update_tiny_timer(uint32_t cycles)
         else if(com == 2) output = false;
         else if(com == 3) output = true;
     };
-    for(uint32_t elapsed = 0; elapsed < cycles; ++elapsed)
-    {
-        if(++tiny_timer_prescaler_cycle < divider) continue;
-        tiny_timer_prescaler_cycle -= divider;
+    // One timer clock, from the prescaler or from T0.
+    auto clock_timer = [&]() {
         const uint8_t current = data[t.tcnt0];
         const uint8_t top = top_value();
         // 11.5.2: a TCNT0 write blocks the compare matches of the next
@@ -671,7 +695,18 @@ void atmega32u4_t::update_tiny_timer(uint32_t cycles)
             }
         }
         data[t.tcnt0] = next;
+    };
+    if(divider)
+    {
+        for(uint32_t elapsed = 0; elapsed < cycles; ++elapsed)
+        {
+            if(++tiny_timer_prescaler_cycle < divider) continue;
+            tiny_timer_prescaler_cycle -= divider;
+            clock_timer();
+        }
     }
+    else
+        while(t0_clocks--) clock_timer();
     timer0.top = top_value();
     timer0.tcnt = data[t.tcnt0];
 }
@@ -862,9 +897,10 @@ bool atmega32u4_t::sleep328p_wake_allowed(uint8_t vector) const
     if(!sleep328p || sleep328p_mode == 0) return true;
     if(is_tiny())
     {
-        // 8126 Table 7-1: ADC Noise Reduction and Power-down wake on the INT0
-        // low level, a pin change and the watchdog; ADC Noise Reduction also
-        // on EEPROM ready and ADC conversion complete. INT0 edges need clkI/O.
+        // 8126 and 2586Q Table 7-1 (p. 34): ADC Noise Reduction and
+        // Power-down wake on the INT0 low level, a pin change and the
+        // watchdog; ADC Noise Reduction also on EEPROM ready and ADC
+        // conversion complete. INT0 edges need clkI/O.
         const tiny_regs_t& t = tiny();
         if(vector == t.int0_vect) return (data[t.mcucr] & 3) == 0;
         if(vector == t.pcint0_vect || vector == t.wdt_vect) return true;
@@ -982,10 +1018,10 @@ ARDENS_FORCEINLINE void atmega32u4_t::check_all_interrupts()
         check_stack_overflow();
         if(wakeup_cycles != 0) return;
 
-        // The lower the vector address, the higher the priority (8126 and
-        // 2586Q 4.7): the requests are collected by vector number and tried
-        // lowest first. One that cannot wake the chip from its sleep mode is
-        // passed over for the next.
+        // The lower the vector address, the higher the priority (8126 4.7,
+        // 2586Q 4.8, p. 12): the requests are collected by vector number and
+        // tried lowest first. One that cannot wake the chip from its sleep
+        // mode is passed over for the next.
         const tiny_regs_t& t = tiny();
         auto& gifr = data[t.gifr];
         const uint8_t gimsk = data[t.gimsk];
@@ -1038,7 +1074,9 @@ ARDENS_FORCEINLINE void atmega32u4_t::check_all_interrupts()
             {
                 // WDIF with WDIE; in Interrupt and System Reset mode the
                 // vector also clears WDIE, so the next time-out resets
-                // (8126 8.5.2, 2586Q 8.5.2).
+                // (8126 8.5.2). 2586Q 8.5.2 (p. 45) has the time-out itself
+                // clear WDIE, to be set again after each interrupt; here
+                // WDIE reads one until the vector is entered.
                 if(!check_interrupt(vector, 0x80, wdtcr)) return false;
                 if((wdtcr & 0x08) && !(wdtcr & 0x80)) wdtcr &= ~0x40;
                 return true;

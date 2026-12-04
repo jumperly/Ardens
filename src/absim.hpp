@@ -426,6 +426,9 @@ struct tiny_regs_t
     uint8_t prtim0, pradc;
     // INT0 pad as a port B bit mask.
     uint8_t int0_bit;
+    // T0 pad as a port B bit mask; 0 when the external Timer0 clock is not
+    // modelled, so CS0 = 110 and 111 leave the timer without a clock.
+    uint8_t t0_bit;
     // MUX bits in ADMUX.
     uint8_t mux_mask;
     // Implemented bits of registers whose layout differs; the rest read zero.
@@ -474,6 +477,7 @@ constexpr tiny_regs_t tiny13a_regs()
     r.ocf0a = 0x04; r.ocf0b = 0x08; r.tov0 = 0x02;
     r.prtim0 = 0x02; r.pradc = 0x01;
     r.int0_bit = 0x02; // PB1
+    r.t0_bit = 0; // T0 (PB2) is not modelled on this profile.
     r.mux_mask = 0x03;
     // DIDR0 bits 5:0 (ADC0D, ADC2D, ADC3D, ADC1D, AIN1D, AIN0D): 13.2.3, p. 87.
     r.admux_mask = 0x63; r.didr0_mask = 0x3f; r.prr_mask = 0x03;
@@ -517,6 +521,7 @@ constexpr tiny_regs_t tiny85_regs()
     r.ocf0a = 0x10; r.ocf0b = 0x08; r.tov0 = 0x02;
     r.prtim0 = 0x04; r.pradc = 0x01; // 7.5.2, p. 38
     r.int0_bit = 0x04; // PB2 (Table 10-3, p. 60)
+    r.t0_bit = 0x04; // PB2 (Table 10-3, p. 60; 11.3.3, p. 67)
     r.mux_mask = 0x0f; // MUX3:0 (17.13.1, p. 134)
     r.admux_mask = 0xff; r.didr0_mask = 0x3f; r.prr_mask = 0x0f;
     // GTCCR (12.3.2, p. 90-91): TSM, PWM1B and COM1B1:0 are stored; FOC1B,
@@ -886,6 +891,8 @@ struct atmega32u4_t
                 return;
             }
             else if(ptr == t.eearl) x &= uint8_t(t.eeprom_mask);
+            // EEAR8 is EEARH bit 0, bits 7:1 read zero (2586Q 5.5.1, p. 20).
+            else if(ptr == t.eearh) x &= uint8_t(t.eeprom_mask >> 8);
             else if(ptr == t.wdtcr) // Timed sequence.
             {
                 st_handle_wdtcsr(*this, ptr, x);
@@ -1009,6 +1016,9 @@ struct atmega32u4_t
     uint32_t clock_divider() const {
         return 1u << std::min<unsigned>(data[is_tiny() ? tiny().clkpr : reg::addr::CLKPR] & 15, 8);
     }
+    // The undivided system clock that CLKPR divides: the 16 MHz crystal of
+    // the ATmega boards or the tiny chip's RC oscillator.
+    uint32_t source_clock_hz() const { return is_tiny() ? tiny().oscillator_hz : 16000000u; }
     void enter_sleep328p();
     void leave_sleep328p();
     bool sleep328p_wake_allowed(uint8_t vector) const;
@@ -1243,6 +1253,8 @@ struct atmega32u4_t
     timer8_t timer2{};
     uint32_t timer2_prescaler_cycle = 0;
     uint32_t tiny_timer_prescaler_cycle = 0;
+    // T0 synchronizer and edge detector stages, bit 0 the newest sample.
+    uint8_t tiny_t0_sync = 0;
     void update_tiny_timer(uint32_t cycles);
     // Called by the board adapter with the synchronizer's actual sample cycle,
     // not the later instruction boundary at which the host observes it.
@@ -1552,9 +1564,17 @@ struct atmega32u4_t
     void start_tiny_adc();
     void update_tiny_adc();
     static void st_handle_tiny_eecr(atmega32u4_t&, uint16_t, uint8_t);
+    // EEARH:EEARL within the EEPROM; the ATtiny13A has EEARL only.
+    uint16_t tiny_eeprom_address() const
+    {
+        const tiny_regs_t& t = tiny();
+        uint16_t address = data[t.eearl];
+        if(t.eearh != tiny_regs_t::NONE) address |= uint16_t(data[t.eearh] << 8);
+        return uint16_t(address & t.eeprom_mask);
+    }
     uint64_t tiny_eeprom_master_enable_until = 0;
     uint64_t tiny_eeprom_done_cycle = 0;
-    uint8_t tiny_eeprom_pending_addr = 0;
+    uint16_t tiny_eeprom_pending_addr = 0;
     uint8_t tiny_eeprom_pending_data = 0xff;
     uint8_t tiny_eeprom_pending_mode = 0;
     bool tiny_eeprom_write_pending = false;
