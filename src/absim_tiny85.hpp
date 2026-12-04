@@ -7,7 +7,8 @@ namespace absim
 // its PLL clock (6.1.5, 12.3.9), the dead time generator (14), USI (15), the
 // extended ADC (17) and the analog comparator (16). The shared tiny blocks
 // (port B, INT0 and PCINT, Timer0, EEPROM, watchdog, sleep, CLKPR) live with
-// the ATtiny13A code and read the chip's layout from tiny().
+// the ATtiny13A code and read the chip's layout from tiny(); the ADC
+// conversion engine is shared too, with the ATtiny85 parts here.
 //
 // Registers of blocks not written yet are plain storage: valid data
 // addresses in data_address_valid() with no behaviour.
@@ -25,6 +26,23 @@ constexpr uint8_t CTC1 = 0x80, PWM1A = 0x40, PWM1B = 0x40, FOC1B = 0x08, FOC1A =
 // PCK, the fast peripheral clock: 64 MHz, 32 MHz in Low Speed Mode (12.1,
 // p. 83; 12.3.9, p. 94).
 constexpr uint64_t PCK_HZ = 64000000, PCK_LSM_HZ = 32000000;
+// ADMUX (17.13.1, p. 134), ADCSRA (17.13.2, p. 136), ADCSRB (17.13.4,
+// p. 137-138; bits 4:3 read zero) and ACSR (16.2.2, p. 120; bit 2 reads
+// zero).
+constexpr uint8_t REFS1 = 0x80, REFS0 = 0x40, ADLAR = 0x20, REFS2 = 0x10, REFS_BITS = 0xd0,
+    ADEN = 0x80, ADSC = 0x40, ADATE = 0x20, ADIF = 0x10, BIN = 0x80, ACME = 0x40, IPR = 0x20,
+    ADTS = 0x07, ADCSRB_BITS = 0xe7, ACD = 0x80, ACBG = 0x40, ACO = 0x20, ACI = 0x10;
+// INTF0 and PCIF in GIFR (9.3.3, p. 52).
+constexpr uint8_t INTF0 = 0x40, PCIF = 0x20;
+// Board ABI analog inputs (avr_analog_input) of the ATtiny85: 0-3 ADC0-ADC3
+// (PB5, PB2, PB4, PB3; Table 17-4, p. 135), 4 AIN0 (PB0) and 5 AIN1 (PB1)
+// (Table 10-5, p. 63).
+constexpr unsigned AIN0_INPUT = 4, AIN1_INPUT = 5;
+// The bandgap ACBG puts on the comparator's positive input, VBG typical
+// (Table 21-4, p. 165).
+constexpr int32_t BANDGAP_MV = 1100;
+// Three CPU clocks of trigger synchronization (17.5, p. 126).
+constexpr uint32_t TRIGGER_SYNC_CLOCKS = 3;
 
 // Timer clocks from TCNT1 = c until it reads v. The counter counts up and
 // goes back to 0x00 after OCR1C (`top`) when `clears` (CTC1 or a PWM mode)
@@ -316,6 +334,170 @@ atmega32u4_t::tiny85_pwm_t atmega32u4_t::tiny85_timer1_pwm(unsigned gpio) const
     const double unit = double(1u << (data[t85::DTPS1] & 3));
     const double pulse = inverted ? period * n - high - (dt & 15) * unit : high - (dt >> 4) * unit;
     return {t1ck / (n * period), std::max(0.0, pulse) / (n * period)};
+}
+
+// ADC (17) and analog comparator (16). The conversion engine (start, sample,
+// end, ADCL lock) is the shared tiny one in absim_atmega32u4.hpp, with the
+// ATtiny85 timing; the code of a conversion comes from the host, asked at
+// the sample (jumperly gate, tiny85_adc_request_*), which owns the voltages,
+// references and result formulas (spec Р6-Р8). Model readings of the
+// datasheet are in the facts file, section 12.1.
+
+void atmega32u4_t::tiny85_analog_reset()
+{
+    tiny85_analog = {};
+    tiny85_analog.clock_origin = cycle_count;
+}
+
+// The data registers present the result by the ADLAR in force: a change
+// acts at once, during a conversion or not (17.13.1, p. 134; 17.13.3,
+// p. 137).
+void atmega32u4_t::tiny85_adc_show()
+{
+    const tiny_regs_t& t = tiny();
+    const uint16_t result = tiny85_analog.result;
+    if(data[t.admux] & t85::ADLAR)
+    {
+        data[t.adcl] = uint8_t((result & 3) << 6);
+        data[t.adch] = uint8_t(result >> 2);
+    }
+    else
+    {
+        data[t.adcl] = uint8_t(result);
+        data[t.adch] = uint8_t(result >> 8);
+    }
+}
+
+// The host request of the conversion in progress, made at its sample:
+// MUX3:0 | BIN << 4 | IPR << 5 and REFS2 << 2 | REFS1 << 1 | REFS0. MUX and
+// REFS are the selection latched at the start (17.6, p. 128); BIN and IPR
+// are not buffered and are read now.
+uint32_t atmega32u4_t::tiny85_adc_request_mux() const
+{
+    const uint8_t adcsrb = data[tiny().adcsrb];
+    return uint32_t(tiny_adc_mux & 0x0f) | ((adcsrb & t85::BIN) ? 0x10u : 0u) |
+        ((adcsrb & t85::IPR) ? 0x20u : 0u);
+}
+
+uint32_t atmega32u4_t::tiny85_adc_request_refs() const
+{
+    const uint8_t admux = tiny_adc_admux;
+    return ((admux & t85::REFS2) ? 4u : 0u) | ((admux & t85::REFS1) ? 2u : 0u) |
+        ((admux & t85::REFS0) ? 1u : 0u);
+}
+
+// ADMUX, ADCSRB and ACSR writes; false for the other registers.
+bool atmega32u4_t::st_tiny85_analog(uint16_t ptr, uint8_t x)
+{
+    const tiny_regs_t& t = tiny();
+    if(ptr == t.admux)
+    {
+        const uint8_t old = data[ptr];
+        data[ptr] = x;
+        // "Whenever these bits are changed, the next conversion will take
+        // 25 ADC clock cycles" (17.13.1, p. 134).
+        if((old ^ x) & t85::REFS_BITS) tiny85_analog.refs_changed = true;
+        if((old ^ x) & t85::ADLAR) tiny85_adc_show();
+        return true;
+    }
+    if(ptr == t.adcsrb)
+    {
+        data[ptr] = x & t85::ADCSRB_BITS;
+        // Selecting a source whose flag is set is a trigger edge (17.13.4,
+        // p. 138).
+        tiny85_adc_poll_trigger();
+        return true;
+    }
+    if(ptr == t.acsr)
+    {
+        // ACO is read-only, ACI is write-one-to-clear (16.2.2, p. 120).
+        const uint8_t old = data[ptr];
+        data[ptr] = uint8_t((x & 0xcb) | (old & t85::ACO) | ((x & t85::ACI) ? 0 : old & t85::ACI));
+        tiny85_adc_poll_trigger();
+        return true;
+    }
+    return false;
+}
+
+// The auto trigger signal: the interrupt flag ADTS selects (Table 17-6,
+// p. 138). 000 is free running, which the end of a conversion restarts;
+// 111 has no source.
+bool atmega32u4_t::tiny85_adc_trigger_level() const
+{
+    const tiny_regs_t& t = tiny();
+    switch(data[t.adcsrb] & t85::ADTS)
+    {
+    case 1: return (data[t.acsr] & t85::ACI) != 0;
+    case 2: return (data[t.gifr] & t85::INTF0) != 0;
+    case 3: return (data[t.tifr] & t.ocf0a) != 0;
+    case 4: return (data[t.tifr] & t.tov0) != 0;
+    case 5: return (data[t.tifr] & t.ocf0b) != 0;
+    case 6: return (data[t.gifr] & t85::PCIF) != 0;
+    default: return false;
+    }
+}
+
+// The edge detector of Figure 17-2 (p. 125), polled at instruction
+// boundaries and after the writes that select the source or clear its flag.
+// A rising edge with ADEN and ADATE starts a conversion unless one is in
+// progress; a flag that stays set starts no other (17.4, p. 124). The ADC
+// runs awake, in Idle and in ADC Noise Reduction (Table 7-1, p. 34).
+void atmega32u4_t::tiny85_adc_poll_trigger()
+{
+    const tiny_regs_t& t = tiny();
+    const bool level = tiny85_adc_trigger_level();
+    if(level && !tiny85_analog.trigger_high &&
+       (data[t.adcsra] & (t85::ADEN | t85::ADATE)) == (t85::ADEN | t85::ADATE) &&
+       !tiny_adc_busy && !(data[t.prr] & t.pradc) && (!sleep328p || sleep328p_mode <= 1))
+    {
+        data[t.adcsra] |= t85::ADSC; // ADSC reads one in every conversion (p. 125).
+        start_tiny_adc(true);
+    }
+    tiny85_analog.trigger_high = level;
+}
+
+// The comparator compares while ACD = 0 and PRADC = 0 (16.2.2, p. 120;
+// 7.5.2, p. 38) and its output synchronizer has the I/O clock: awake and in
+// Idle (Table 7-1, p. 34).
+bool atmega32u4_t::tiny85_comparator_active() const
+{
+    const tiny_regs_t& t = tiny();
+    return !(data[t.acsr] & t85::ACD) && !(data[t.prr] & t.pradc) &&
+        !(sleep328p && sleep328p_mode != 0);
+}
+
+// The board analog input on the negative comparator input: ADC channel
+// MUX[1:0] with ACME and the ADC off, AIN1 otherwise (Table 16-1, p. 119).
+unsigned atmega32u4_t::tiny85_comparator_negative() const
+{
+    const tiny_regs_t& t = tiny();
+    if((data[t.adcsrb] & t85::ACME) && !(data[t.adcsra] & t85::ADEN)) return data[t.admux] & 3;
+    return t85::AIN1_INPUT;
+}
+
+// One comparison, inputs in millivolts, negative when unknown: AIN0, or the
+// bandgap with ACBG (16.2.2, p. 120), against the negative input. ACO is set
+// when the positive input is higher (16, p. 119) and holds while an input is
+// unknown. ACI follows the output event ACIS selects (Table 16-2, p. 121;
+// the reserved 01 sets nothing). The first comparison after a reset only
+// sets ACO: its initial value is N/A, ACI's zero (p. 120).
+void atmega32u4_t::tiny85_comparator_update(int32_t ain0_mv, int32_t negative_mv)
+{
+    if(!tiny85_comparator_active()) return;
+    auto& acsr = data[tiny().acsr];
+    const int32_t positive = (acsr & t85::ACBG) ? t85::BANDGAP_MV : ain0_mv;
+    if(positive < 0 || negative_mv < 0) return;
+    const bool high = positive > negative_mv;
+    const bool before = (acsr & t85::ACO) != 0;
+    acsr = uint8_t((acsr & ~t85::ACO) | (high ? t85::ACO : 0));
+    if(!tiny85_analog.aco_valid)
+    {
+        tiny85_analog.aco_valid = true;
+        return;
+    }
+    if(before == high) return;
+    const uint8_t mode = acsr & 3;
+    if(mode == 0 || (mode == 2 && !high) || (mode == 3 && high)) acsr |= t85::ACI;
 }
 
 }

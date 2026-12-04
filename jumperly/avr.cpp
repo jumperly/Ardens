@@ -264,7 +264,11 @@ struct Avr {
         } else if(type == PQ_ADC && cpu.is_tiny() && cpu.tiny_adc_busy &&
             !(cpu.data[cpu.tiny().prr] & cpu.tiny().pradc) &&
             !cpu.tiny_adc_sampled && ready != ADC) {
-            if(cpu.tiny_adc_mux >= analog_mv.size() || analog_mv[cpu.tiny_adc_mux] < 0)
+            // Every ATtiny85 conversion asks the host, which resolves the
+            // references, differential pairs and internal channels.
+            if(cpu.is_tiny85())
+                request(ADC, cpu.tiny85_adc_request_mux(), cpu.tiny85_adc_request_refs());
+            else if(cpu.tiny_adc_mux >= analog_mv.size() || analog_mv[cpu.tiny_adc_mux] < 0)
                 request(ADC, cpu.tiny_adc_mux, (cpu.tiny_adc_admux >> 6) & 1);
         } else if(type == PQ_ADC && cpu.adc_busy && ready != ADC) {
             if(!cpu.adc328p_sampled)
@@ -1254,6 +1258,13 @@ struct Avr {
             pwm(9),pwm(10),pwm(11),pwm(12),pwm(13),pwm(44),pwm(45),pwm(46)};
         return {pwm(3),pwm(5),pwm(6),pwm(9),pwm(10),pwm(11),pwm(13)};
     }
+    // ATtiny85 comparator inputs from the board's analog inputs (4 AIN0, 5
+    // AIN1, 0-3 ADC0-ADC3 for ACME); the comparison is the core's.
+    void refresh_tiny85_comparator() {
+        if(!cpu.is_tiny85()) return;
+        cpu.tiny85_comparator_update(analog_mv[t85::AIN0_INPUT],
+            analog_mv[cpu.tiny85_comparator_negative()]);
+    }
     void refresh_comparator() {
         if(cpu.sleep328p && cpu.sleep328p_mode != 0) return;
         auto& acsr = cpu.data[addr::ACSR];
@@ -1523,6 +1534,7 @@ struct Avr {
         const auto pwm_before = pwms();
         while(!halted && oscillator_cycles - start < budget) {
             refresh_tiny_inputs();
+            refresh_tiny85_comparator();
             const uint64_t previous = cpu.cycle_count;
             const uint32_t divider = cpu.clock_divider();
             cpu.advance_cycle();
@@ -1535,6 +1547,7 @@ struct Avr {
             }
             if(pending != NONE || !cpu.advance_peripherals()) break;
             refresh_tiny_inputs();
+            refresh_tiny85_comparator();
             if(before != outputs() || pwm_before != pwms()) break;
         }
         return uint32_t(oscillator_cycles - start);

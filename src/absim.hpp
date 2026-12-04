@@ -591,9 +591,9 @@ struct atmega32u4_t
     // The tiny profiles share port B, INT0 and pin change interrupts,
     // Timer0, the ADC, EEPROM, the watchdog, sleep and the clock prescaler.
     // Neither chip has a UART, an SPI or TWI module or USB. The analog
-    // comparator, Timer1, the PLL and the USI of the ATtiny85 belong in
-    // absim_tiny85.hpp; the ATtiny13A comparator is not modelled. Flash
-    // self-programming is not modelled.
+    // comparator, the ADC auto trigger and timing, Timer1, the PLL and the
+    // USI of the ATtiny85 belong in absim_tiny85.hpp; the ATtiny13A
+    // comparator is not modelled. Flash self-programming is not modelled.
     bool is_tiny13a() const { return device == avr_device_t::attiny13a; }
     bool is_tiny85() const { return device == avr_device_t::attiny85; }
     // Any tiny profile: the shared tiny code paths, which read the chip's
@@ -871,7 +871,12 @@ struct atmega32u4_t
                 uint8_t value = x & 0xef;
                 if(!(x & 0x10)) value |= old & 0x10;
                 if(tiny_adc_busy && (old & 0x40)) value |= 0x40;
-                if(!(old & 0x80) && (value & 0x80)) tiny_adc_first = true;
+                if(!(old & 0x80) && (value & 0x80))
+                {
+                    tiny_adc_first = true;
+                    // The ATtiny85 prescaler counts from ADEN (2586Q 17.5, p. 125).
+                    if(is_tiny85()) tiny85_analog.clock_origin = cycle_count;
+                }
                 if(!(value & 0x80))
                 {
                     value &= ~0x40;
@@ -881,10 +886,14 @@ struct atmega32u4_t
                 data[ptr] = value;
                 if((value & 0x80) && (x & 0x40) && !(old & 0x40))
                     start_tiny_adc();
+                if(is_tiny85()) tiny85_adc_poll_trigger();
                 return;
             }
-            // ATtiny85 Timer1, PLL and dead time registers (absim_tiny85.hpp).
+            // ATtiny85 Timer1, PLL and dead time registers, and the ADC and
+            // comparator registers with ATtiny85 behaviour (absim_tiny85.hpp).
             if(ptr >= t.timer1_first && ptr <= t.timer1_last && st_tiny85_timer1(ptr, x))
+                return;
+            if(is_tiny85() && st_tiny85_analog(ptr, x))
                 return;
             if(ptr == t.admux) x &= t.admux_mask;
             else if(ptr == t.acsr) // ACO is read-only and ACI is write-one-to-clear.
@@ -963,6 +972,8 @@ struct atmega32u4_t
             else if(ptr == t.tifr || ptr == t.gifr) // Write-one-to-clear.
             {
                 data[ptr] &= ~x;
+                // A cleared ATtiny85 trigger flag can rise again in this step.
+                if(is_tiny85()) tiny85_adc_poll_trigger();
                 return;
             }
             else if(ptr == t.timsk) x &= t.timsk_mask;
@@ -1293,6 +1304,27 @@ struct atmega32u4_t
     bool st_tiny85_timer1(uint16_t ptr, uint8_t x);
     int tiny85_timer1_output(unsigned gpio) const;
     tiny85_pwm_t tiny85_timer1_pwm(unsigned gpio) const;
+    // ATtiny85 ADC and analog comparator (2586Q 16, 17) beyond the shared
+    // tiny conversion engine; absim_tiny85.hpp.
+    struct tiny85_analog_t
+    {
+        uint64_t clock_origin; // CPU cycle the ADC prescaler counts from (ADEN, trigger)
+        uint16_t result;       // conversion result the data registers present
+        bool trigger_high;     // auto trigger signal at the last poll
+        bool refs_changed;     // REFS written: the next conversion takes 25 ADC clocks
+        bool aco_valid;        // ACO holds a comparison made since the reset
+    };
+    tiny85_analog_t tiny85_analog{};
+    void tiny85_analog_reset();
+    void tiny85_adc_show();
+    uint32_t tiny85_adc_request_mux() const;
+    uint32_t tiny85_adc_request_refs() const;
+    bool st_tiny85_analog(uint16_t ptr, uint8_t x);
+    bool tiny85_adc_trigger_level() const;
+    void tiny85_adc_poll_trigger();
+    bool tiny85_comparator_active() const;
+    unsigned tiny85_comparator_negative() const;
+    void tiny85_comparator_update(int32_t ain0_mv, int32_t negative_mv);
     // Called by the board adapter with the synchronizer's actual sample cycle,
     // not the later instruction boundary at which the host observes it.
     void timer_external_clock_edge(unsigned timer_number, bool rising,
@@ -1598,7 +1630,9 @@ struct atmega32u4_t
     bool tiny_adc_pending_left_adjust = false;
     uint64_t tiny_adc_sample_cycle = 0;
     uint64_t tiny_adc_end_cycle = 0;
-    void start_tiny_adc();
+    // `triggered`: an auto trigger edge; `continuous`: free running, right
+    // after the previous conversion. Both shape the ATtiny85 timing only.
+    void start_tiny_adc(bool triggered = false, bool continuous = false);
     void update_tiny_adc();
     static void st_handle_tiny_eecr(atmega32u4_t&, uint16_t, uint8_t);
     // EEARH:EEARL within the EEPROM; the ATtiny13A has EEARL only.

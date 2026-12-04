@@ -569,7 +569,11 @@ const place = (...segments) => {
   return Array.from(words, (word) => word ?? 0xffff);
 };
 
-async function withTiny85(words, body) {
+// An ATtiny85 conversion asks the host for its code (bus kind 3, arguments MUX | BIN << 4 | IPR << 5
+// and REFS2 << 2 | REFS1 << 1 | REFS0), as the board adapter does. The body's avr_run answers each
+// request with `adc(arg0, arg1)`, records it with the CPU clock it was made at, and runs on with the
+// rest of its budget; `requests` is the body's third argument.
+async function withTiny85(words, body, adc = () => 0) {
   const { instance } = await WebAssembly.instantiate(wasm, {
     env: { emscripten_notify_memory_growth() {} },
     wasi_snapshot_preview1: { random_get: () => 0 },
@@ -583,11 +587,23 @@ async function withTiny85(words, body) {
     flash[index * 2] = word & 0xff;
     flash[index * 2 + 1] = word >> 8;
   });
+  const requests = [];
+  const run = (handle, budget) => {
+    let used = 0;
+    for (;;) {
+      used += e.avr_run(handle, budget - used);
+      if (e.avr_bus_kind(handle) !== 3) return used;
+      const mux = e.avr_bus_arg0(handle), refs = e.avr_bus_arg1(handle);
+      requests.push({ mux, refs, clock: e.avr_cycles(handle) / e.avr_clock_divider(handle) });
+      e.avr_bus_complete(handle, adc(mux, refs));
+      if (used >= budget) return used;
+    }
+  };
   const p = e.malloc(flash.length);
   try {
     new Uint8Array(e.memory.buffer, p, flash.length).set(flash);
     assert.equal(e.avr_load(a, p, flash.length), 1);
-    await body(e, a);
+    await body({ ...e, avr_run: run }, a, requests);
   } finally {
     e.free(p);
     e.avr_delete(a);
@@ -1975,6 +1991,390 @@ test('ATtiny85 Timer1 runs in Idle and stops in ADC Noise Reduction and Power-do
     );
     await withTiny85(words, (e, a) => {
       runClocks(e, a, 2000);
+      assert.equal(e.avr_gpio_state(a, 0) === 1, wakes, `SM ${sm}`);
+      assert.equal(e.avr_data_read(a, 20) > 0, wakes, `SM ${sm}`);
+    });
+  }
+});
+
+// ATtiny85 ADC and analog comparator (2586Q 16, 17). ADMUX (17.13.1, p. 134): REFS1 bit 7, REFS0
+// bit 6, ADLAR bit 5, REFS2 bit 4, MUX3:0. ADCSRA (17.13.2, p. 136): ADEN bit 7, ADSC 6, ADATE 5, ADIF
+// 4, ADIE 3, ADPS2:0 (Table 17-5: 010 divides by 4). ADCSRB (17.13.4, p. 137-138): BIN bit 7, ACME
+// 6, IPR 5, ADTS2:0. ACSR (16.2.2, p. 120): ACD bit 7, ACBG 6, ACO 5, ACI 4, ACIE 3, ACIS1:0. The
+// factory fuses run the CPU at 1 MHz. The board ABI numbers the analog inputs 0-3 ADC0-ADC3 (PB5,
+// PB2, PB4, PB3), 4 AIN0 (PB0) and 5 AIN1 (PB1), in millivolts.
+const AD = { ADEN: 0x80, ADSC: 0x40, ADATE: 0x20, ADIF: 0x10, ADIE: 0x08, DIV4: 0x02 };
+const AC = { ACD: 0x80, ACBG: 0x40, ACO: 0x20, ACI: 0x10, ACIE: 0x08 };
+const ioRead = (e, a, r) => e.avr_data_read(a, r + 0x20);
+const cpuClock = (e, a) => e.avr_cycles(a) / e.avr_clock_divider(a);
+// Runs `steps` instructions one at a time (a budget of one oscillator cycle is one step) and records
+// the CPU clock and the listed I/O registers before the first and after each step. Row k holds the
+// state at the clock instruction k starts at, when every instruction before it takes one clock.
+const trace = (e, a, steps, regs) => {
+  const row = () => ({ clock: cpuClock(e, a), ...Object.fromEntries(regs.map((r) => [r, ioRead(e, a, r)])) });
+  const rows = [row()];
+  for (let i = 0; i < steps; i++) {
+    e.avr_run(a, 1);
+    rows.push(row());
+  }
+  return rows;
+};
+// Clocks at which `bit` of register `reg` changes in a trace, with its new level.
+const changes = (rows, reg, bit) => rows.flatMap((row, i) =>
+  i > 0 && ((rows[i - 1][reg] ^ row[reg]) & bit) ? [{ clock: row.clock, high: (row[reg] & bit) !== 0 }] : []);
+// The ADC prescaler counts from ADEN (17.5, p. 125); a single conversion starts at the next rising
+// edge of the ADC clock after the ADSC write (p. 125). The edges here are CPU clock / 4.
+const nextEdge = (origin, write) => origin + 4 * (Math.floor((write - origin) / 4) + 1);
+// Reads ADCL, then ADCH, as the data register access order requires (17.13.3, p. 137).
+const adcResult = (e, a) => {
+  const low = ioRead(e, a, T85.ADCL);
+  return low | (ioRead(e, a, T85.ADCH) << 8);
+};
+const waitAdsc = [sbic(T85.ADCSRA, 6), rjmp(-2)];
+
+test('ATtiny85 ADC: the first conversion takes 25 ADC clocks, the next 13; ADSC, ADIF and the host request', async () => {
+  // Table 17-1 (p. 127): the first conversion after ADEN samples at 13.5 ADC clocks and ends at 25, a
+  // normal one samples at 1.5 and ends at 13. At the end ADIF is set and ADSC cleared (p. 126); writing
+  // one clears ADIF (p. 136). REFS2:0 = 111 and MUX = 0111 with BIN and IPR ask the host with
+  // MUX | BIN << 4 | IPR << 5 = 55 and REFS2:0 = 7; the code 0x2a5 is right adjusted (17.13.3).
+  const words = [
+    ...setIo(T85.ADMUX, 0xd7), ...setIo(T85.ADCSRB, 0xa0),
+    ...setIo(T85.ADCSRA, AD.ADEN | AD.DIV4), // OUT is instruction 5: ADEN
+    ...setIo(T85.ADCSRA, AD.ADEN | AD.ADSC | AD.DIV4), // instruction 7: first ADSC
+    ...Array(110).fill(NOP),
+    ...setIo(T85.ADCSRA, AD.ADEN | AD.ADSC | AD.ADIF | AD.DIV4), // instruction 119: second ADSC
+    ...Array(60).fill(NOP), LOOP,
+  ];
+  await withTiny85(words, (e, a, requests) => {
+    const rows = trace(e, a, 180, [T85.ADCSRA]);
+    rows.slice(0, 120).forEach((row, k) => assert.equal(row.clock - rows[0].clock, k));
+    const [aden, s1, s2] = [rows[5].clock, rows[7].clock, rows[119].clock];
+    const [start1, start2] = [nextEdge(aden, s1), nextEdge(aden, s2)];
+    assert.deepEqual(changes(rows, T85.ADCSRA, AD.ADSC), [
+      { clock: s1 + 1, high: true }, { clock: start1 + 25 * 4, high: false },
+      { clock: s2 + 1, high: true }, { clock: start2 + 13 * 4, high: false },
+    ]);
+    assert.deepEqual(changes(rows, T85.ADCSRA, AD.ADIF), [
+      { clock: start1 + 25 * 4, high: true }, { clock: s2 + 1, high: false },
+      { clock: start2 + 13 * 4, high: true },
+    ]);
+    assert.deepEqual(requests, [
+      { mux: 55, refs: 7, clock: start1 + 13.5 * 4 },
+      { mux: 55, refs: 7, clock: start2 + 1.5 * 4 },
+    ]);
+    assert.equal(adcResult(e, a), 0x2a5);
+  }, () => 0x2a5);
+});
+
+test('ATtiny85 ADC: ADLAR acts at once, an ADCL read holds the data registers until ADCH', async () => {
+  // ADLAR changes the data registers at once, during a conversion or not (17.13.1, p. 134). After an
+  // ADCL read the registers are not updated until ADCH is read; a conversion that ends meanwhile is
+  // lost, and ADIF is still set (17.3, p. 124). Three conversions return 0x2b5, 0x123 and 0x3c7.
+  const start = setIo(T85.ADCSRA, AD.ADEN | AD.ADSC | AD.ADIF | AD.DIV4);
+  const words = [
+    ...start, ...waitAdsc, inp(2, T85.ADCL), inp(3, T85.ADCH),
+    ...setIo(T85.ADMUX, 0x20), inp(4, T85.ADCL), inp(5, T85.ADCH), ...setIo(T85.ADMUX, 0),
+    inp(6, T85.ADCL), ...start, ...waitAdsc, inp(7, T85.ADCSRA), inp(8, T85.ADCH),
+    inp(9, T85.ADCL), inp(10, T85.ADCH),
+    ...start, ...waitAdsc, inp(11, T85.ADCL), ...setIo(T85.ADMUX, 0x20), inp(12, T85.ADCH),
+    inp(13, T85.ADCL), inp(14, T85.ADCH), LOOP,
+  ];
+  const codes = [0x2b5, 0x123, 0x3c7];
+  await withTiny85(words, (e, a, requests) => {
+    settle(e, a);
+    const r = (n) => e.avr_data_read(a, n);
+    assert.equal(requests.length, 3);
+    assert.deepEqual([r(2), r(3)], [0xb5, 0x02]);
+    assert.deepEqual([r(4), r(5)], [0x40, 0xad]); // 0x2b5 left adjusted
+    assert.equal(r(6), 0xb5);
+    assert.equal(r(7) & AD.ADIF, AD.ADIF);
+    assert.deepEqual([r(8), r(9), r(10)], [0x02, 0xb5, 0x02]); // 0x123 is lost
+    assert.equal(r(11), 0xc7);
+    assert.deepEqual([r(12), r(13), r(14)], [0xf1, 0xc0, 0xf1]); // 0x3c7 left adjusted while held
+  }, () => codes.shift());
+});
+
+test('ATtiny85 ADC free running: conversions follow each other at once, ADSC stays one', async () => {
+  // ADATE with ADTS = 000 (Table 17-6, p. 138): the first conversion is started by ADSC, the next one
+  // starts immediately after each conversion completes, while ADSC remains high (p. 124, 127). ADEN
+  // and ADSC in one write: the first conversion (25 clocks, sample at 13.5) starts at the first ADC
+  // clock edge; the next ones sample 1.5 clocks after the previous end and take 13 (Table 17-1).
+  const words = [...setIo(T85.ADCSRA, AD.ADEN | AD.ADSC | AD.ADATE | AD.DIV4), ...Array(400).fill(NOP), LOOP];
+  await withTiny85(words, (e, a, requests) => {
+    const rows = trace(e, a, 360, [T85.ADCSRA]);
+    const write = rows[1].clock;
+    const start = nextEdge(write, write);
+    const end1 = start + 25 * 4;
+    assert.deepEqual(requests.slice(0, 5).map((q) => q.clock),
+      [start + 13.5 * 4, ...[0, 1, 2, 3].map((n) => end1 + n * 13 * 4 + 1.5 * 4)]);
+    rows.slice(2).forEach((row) => assert.equal(row[T85.ADCSRA] & AD.ADSC, AD.ADSC, `clock ${row.clock}`));
+    assert.deepEqual(changes(rows, T85.ADCSRA, AD.ADIF), [{ clock: end1, high: true }]);
+  });
+});
+
+test('ATtiny85 ADC auto trigger: the Timer0 overflow edge starts a conversion; a flag left set starts no more', async () => {
+  // A rising edge of the selected flag resets the prescaler and starts a conversion; the sample is two
+  // ADC clocks after the edge plus three CPU clocks of synchronization (17.5, p. 126), and it ends at
+  // 13.5 ADC clocks (Table 17-1). A flag still set when the conversion completes starts no new one
+  // (17.4, p. 124). A first single conversion takes the 25-clock start-up; ADTS = 100 selects TOV0
+  // (Table 17-6). TOV0 is TIFR bit 1, Timer0 runs on clk/1 (TCCR0B = 1).
+  const words = [
+    ...setIo(T85.ADCSRA, AD.ADEN | AD.ADSC | AD.DIV4), ...Array(110).fill(NOP),
+    ...setIo(T85.ADCSRB, 4), ...setIo(T85.ADCSRA, AD.ADEN | AD.ADATE | AD.ADIF | AD.DIV4),
+    ...setIo(T85.TCCR0B, 1), ...Array(1400).fill(NOP), LOOP,
+  ];
+  await withTiny85(words, (e, a, requests) => {
+    const rows = trace(e, a, 1400, [T85.ADCSRA, T85.TIFR]);
+    const [tov] = changes(rows, T85.TIFR, 0x02);
+    assert.ok(tov && tov.high);
+    const edge = tov.clock;
+    assert.equal(requests.length, 2);
+    assert.equal(requests[1].clock, edge + 3 + 2 * 4);
+    assert.deepEqual(changes(rows, T85.ADCSRA, AD.ADSC).slice(2),
+      [{ clock: edge, high: true }, { clock: edge + 3 + 13.5 * 4, high: false }]);
+    assert.deepEqual(changes(rows, T85.ADCSRA, AD.ADIF).slice(2), [{ clock: edge + 3 + 13.5 * 4, high: true }]);
+    // Three more overflows, TOV0 never cleared.
+    assert.ok(rows.at(-1).clock - edge > 3 * 256);
+  });
+});
+
+test('ATtiny85 ADC auto trigger from each source of Table 17-6', async () => {
+  // ADTS 001 analog comparator (ACI), 010 INT0 (INTF0), 011 Timer0 compare A (OCF0A), 100 Timer0
+  // overflow (TOV0), 101 Timer0 compare B (OCF0B), 110 pin change (PCIF) (Table 17-6, p. 138). A
+  // conversion is triggered by the rising edge of the selected interrupt flag; an edge while the flag
+  // stays set does not exist, so a second event starts nothing (17.4, p. 124). INT0 any change: ISC01:00
+  // = 01 (Table 9-2, p. 51), INT0 and PCIE enabled in GIMSK with I = 0 (9.3.2, p. 51). PCMSK bit 4
+  // selects PB4 (9.3.4, p. 52). ACIS = 00 sets ACI on every output change (Table 16-2).
+  const pin = (gpio, level) => (e, a) => e.avr_gpio_input(a, gpio, level);
+  const ain0 = (mv) => (e, a) => e.avr_analog_input(a, 4, mv);
+  const sources = [
+    { adts: 1, name: 'analog comparator', setup: [],
+      before: (e, a) => { e.avr_analog_input(a, 5, 1000); ain0(2000)(e, a); }, event: ain0(500), again: ain0(2000) },
+    { adts: 2, name: 'INT0', setup: [...setIo(T85.MCUCR, 0x01), ...setIo(T85.GIMSK, 0x40)],
+      before: pin(2, 0), event: pin(2, 1), again: pin(2, 0) },
+    { adts: 3, name: 'Timer0 compare A', setup: [...setIo(T85.OCR0A, 100), ...setIo(T85.TCCR0B, 1)] },
+    { adts: 4, name: 'Timer0 overflow', setup: setIo(T85.TCCR0B, 1) },
+    { adts: 5, name: 'Timer0 compare B', setup: [...setIo(T85.OCR0B, 100), ...setIo(T85.TCCR0B, 1)] },
+    { adts: 6, name: 'pin change', setup: [...setIo(T85.PCMSK, 0x10), ...setIo(T85.GIMSK, 0x20)],
+      before: pin(4, 0), event: pin(4, 1), again: pin(4, 0) },
+  ];
+  for (const source of sources) {
+    const words = [...setIo(T85.ADCSRB, source.adts), ...setIo(T85.ADCSRA, AD.ADEN | AD.ADATE | AD.DIV4),
+      ...source.setup, LOOP];
+    await withTiny85(words, (e, a, requests) => {
+      source.before?.(e, a);
+      runClocks(e, a, 50);
+      assert.equal(requests.length, 0, `${source.name}: before the event`);
+      source.event?.(e, a);
+      runClocks(e, a, 600);
+      assert.equal(requests.length, 1, `${source.name}: the event`);
+      assert.equal(ioRead(e, a, T85.ADCSRA) & (AD.ADSC | AD.ADIF), AD.ADIF, source.name);
+      source.again?.(e, a);
+      runClocks(e, a, 1200);
+      assert.equal(requests.length, 1, `${source.name}: the flag stayed set`);
+    });
+  }
+});
+
+test('ATtiny85 ADC auto trigger: switching to a set source is an edge, switching to free running is not', async () => {
+  // "switching from a trigger source that is cleared to a trigger source that is set, will generate a
+  // positive edge on the trigger signal"; "Switching to Free Running mode (ADTS[2:0]=0) will not cause
+  // a trigger event, even if the ADC Interrupt Flag is set" (17.13.4, p. 138). ACI stays clear (no
+  // comparator input); the program waits for TOV0 (TIFR bit 1), selects it, waits for ADIF and selects
+  // free running.
+  const words = [
+    ...setIo(T85.ADCSRB, 1), ...setIo(T85.ADCSRA, AD.ADEN | AD.ADATE | AD.DIV4), ...setIo(T85.TCCR0B, 1),
+    inp(17, T85.TIFR), sbrs(17, 1), rjmp(-3),
+    ...setIo(T85.ADCSRB, 4), sbis(T85.ADCSRA, 4), rjmp(-2), ...setIo(T85.ADCSRB, 0),
+    ...Array(300).fill(NOP), LOOP,
+  ];
+  await withTiny85(words, (e, a, requests) => {
+    runClocks(e, a, 1000);
+    assert.equal(requests.length, 1);
+    assert.equal(ioRead(e, a, T85.ADCSRB), 0);
+    assert.equal(ioRead(e, a, T85.ADCSRA) & (AD.ADSC | AD.ADIF), AD.ADIF);
+  });
+});
+
+test('ATtiny85 ADC: MUX and REFS written during a conversion act from the next one; a REFS change makes it 25 clocks', async () => {
+  // "If a different data channel is selected while a conversion is in progress, the ADC will finish
+  // the current conversion before performing the channel change" (17.4, p. 124); REFS changed during
+  // a conversion act after it, and "Whenever these bits are changed, the next conversion will take 25
+  // ADC clock cycles" (17.13.1, p. 134). The selection follows ADMUX until the conversion starts at the
+  // ADC clock edge after ADSC, so the program changes MUX two ADC clocks after the ADSC write, as
+  // 17.6 (p. 128) advises.
+  const start = setIo(T85.ADCSRA, AD.ADEN | AD.ADSC | AD.ADIF | AD.DIV4);
+  const words = [
+    ...setIo(T85.ADMUX, 0x01), ...start, ...Array(8).fill(NOP), ...setIo(T85.ADMUX, 0x02), ...Array(102).fill(NOP),
+    ...start, ...Array(60).fill(NOP), ...setIo(T85.ADMUX, 0x42), ...start, ...Array(110).fill(NOP),
+    ...start, ...Array(60).fill(NOP), LOOP,
+  ];
+  await withTiny85(words, (e, a, requests) => {
+    const rows = trace(e, a, 470, [T85.ADCSRA]);
+    const adsc = changes(rows, T85.ADCSRA, AD.ADSC);
+    assert.equal(adsc.length, 8);
+    const aden = adsc[0].clock - 1; // ADEN and the first ADSC in one write
+    const lengths = [0, 2, 4, 6].map((i) => adsc[i + 1].clock - nextEdge(aden, adsc[i].clock - 1));
+    assert.deepEqual(lengths, [25 * 4, 13 * 4, 25 * 4, 13 * 4]);
+    assert.deepEqual(requests.map((q) => [q.mux, q.refs]), [[1, 0], [2, 0], [2, 1], [2, 1]]);
+  });
+});
+
+test('ATtiny85 ADC Noise Reduction starts a conversion whose interrupt (0x0008) wakes the CPU', async () => {
+  // Entering ADC Noise Reduction with the ADC enabled starts a conversion (7.1.2, p. 35; 17.7, p. 128);
+  // ADC conversion complete wakes the chip (Table 7-1, p. 34) through vector 0x0008 (Table 9-1, p. 48),
+  // whose entry clears ADIF (17.13.2, p. 136). MCUCR: SE bit 5, SM = 01 (Table 7-2, p. 38).
+  const words = place(
+    [0, [rjmp(14)]],
+    [8, [rjmp(40 - 8 - 1)]],
+    [15, [...setIo(T85.ADCSRA, AD.ADEN | AD.ADIE | AD.DIV4), ...setIo(T85.MCUCR, 0x28), SEI, SLEEP,
+      sbi(T85.DDRB, 0), LOOP]],
+    [40, [inp(20, T85.ADCL), inp(21, T85.ADCH), inc(22), inp(23, T85.ADCSRA), RETI]],
+  );
+  await withTiny85(words, (e, a, requests) => {
+    runClocks(e, a, 400);
+    assert.deepEqual(requests.map((q) => [q.mux, q.refs]), [[0, 0]]);
+    assert.equal(e.avr_gpio_state(a, 0), 1);
+    const r = (n) => e.avr_data_read(a, n);
+    assert.deepEqual([r(20), r(21), r(22), r(23) & AD.ADIF], [0x55, 0x01, 1, 0]);
+  }, () => 0x155);
+});
+
+test('ATtiny85 PRADC: the ADC and the comparator stop', async () => {
+  // PRADC shuts the ADC down; "the analogue comparator can not be used when this bit is high"
+  // (7.5.2, p. 38). An ADSC write converts nothing; comparator input changes set no ACI.
+  const words = [...setIo(T85.PRR, 0x01), ...setIo(T85.ADCSRA, AD.ADEN | AD.ADSC | AD.DIV4), LOOP];
+  await withTiny85(words, (e, a, requests) => {
+    runClocks(e, a, 50);
+    e.avr_analog_input(a, 5, 1000);
+    for (const mv of [2000, 500, 2000, 500]) {
+      e.avr_analog_input(a, 4, mv);
+      runClocks(e, a, 100);
+    }
+    assert.equal(requests.length, 0);
+    assert.equal(ioRead(e, a, T85.ADCSRA) & AD.ADIF, 0);
+    assert.equal(ioRead(e, a, T85.ACSR) & AC.ACI, 0);
+  });
+});
+
+test('ATtiny85 ADCSRB bits 4:3 and ACSR bit 2 read zero', async () => {
+  // ADCSRB bits 4:3 are reserved and always read zero (17.13.4, p. 138); so is ACSR bit 2 (16.2.2,
+  // p. 120). The comparator inputs are unknown, so ACO is not written.
+  await withTiny85([...setIo(T85.ADCSRB, 0xff), inp(1, T85.ADCSRB), ...setIo(T85.ACSR, 0x47),
+    inp(2, T85.ACSR), LOOP], (e, a) => {
+    settle(e, a);
+    assert.equal(e.avr_data_read(a, 1), 0xe7);
+    assert.equal(e.avr_data_read(a, 2) & ~AC.ACO, 0x43);
+  });
+});
+
+// Sets the comparator inputs in millivolts, runs a few clocks and returns ACO.
+const acoOf = (e, a, inputs) => {
+  for (const [channel, mv] of Object.entries(inputs)) e.avr_analog_input(a, Number(channel), mv);
+  runClocks(e, a, 8);
+  return ioRead(e, a, T85.ACSR) & AC.ACO;
+};
+
+test('ATtiny85 comparator: ACO compares AIN0, or the bandgap with ACBG, with AIN1', async () => {
+  // ACO is set when AIN0 is higher than AIN1 (16, p. 119); ACBG puts the bandgap on the positive input
+  // (16.2.2, p. 120), VBG 1.1 V typical (Table 21-4, p. 165). After reset ACO follows the inputs and
+  // ACI is zero (initial value, p. 120).
+  await withTiny85([LOOP], (e, a) => {
+    assert.equal(acoOf(e, a, { 4: 2000, 5: 1000 }), AC.ACO);
+    assert.equal(ioRead(e, a, T85.ACSR) & AC.ACI, 0);
+    assert.equal(acoOf(e, a, { 4: 999 }), 0);
+    assert.equal(acoOf(e, a, { 4: 1001 }), AC.ACO);
+    assert.equal(acoOf(e, a, { 4: 1000 }), 0); // equal is not higher
+  });
+  await withTiny85([...setIo(T85.ACSR, AC.ACBG), LOOP], (e, a) => {
+    runClocks(e, a, 10);
+    assert.equal(acoOf(e, a, { 4: 0, 5: 1099 }), AC.ACO);
+    assert.equal(acoOf(e, a, { 4: 5000, 5: 1101 }), 0);
+    assert.equal(acoOf(e, a, { 4: 5000, 5: 1100 }), 0);
+  });
+});
+
+test('ATtiny85 comparator: ACME with the ADC off takes the negative input from MUX1:0', async () => {
+  // ACME = 1 and ADEN = 0: MUX[1:0] select ADC0-ADC3 as the negative input; ACME = 0 or ADEN = 1 leave
+  // AIN1 (16.1, Table 16-1, p. 119). AIN0 2000 mV; AIN1 0 mV would give ACO = 1.
+  for (const mux of [0, 1, 2, 3]) {
+    await withTiny85([...setIo(T85.ADCSRB, 0x40), ...setIo(T85.ADMUX, mux), LOOP], (e, a) => {
+      runClocks(e, a, 10);
+      const others = (mv) => Object.fromEntries([0, 1, 2, 3].filter((c) => c !== mux).map((c) => [c, mv]));
+      assert.equal(acoOf(e, a, { 4: 2000, 5: 0, ...others(0), [mux]: 3000 }), 0, `MUX ${mux}`);
+      assert.equal(acoOf(e, a, { ...others(3000), [mux]: 1000 }), AC.ACO, `MUX ${mux}`);
+    });
+  }
+  await withTiny85([...setIo(T85.ADCSRB, 0x40), ...setIo(T85.ADMUX, 3), ...setIo(T85.ADCSRA, AD.ADEN), LOOP],
+    (e, a) => {
+      runClocks(e, a, 10);
+      assert.equal(acoOf(e, a, { 3: 3000, 4: 2000, 5: 1000 }), AC.ACO);
+    });
+});
+
+test('ATtiny85 comparator interrupt: ACIS toggle, falling and rising edges; vector 0x0007 clears ACI', async () => {
+  // ACIS1:0 = 00 any output change, 10 falling, 11 rising (Table 16-2, p. 121); ANA_COMP is vector
+  // 0x0007 (Table 9-1, p. 48), whose entry clears ACI (16.2.2, p. 120). Five rises and five falls.
+  for (const [acis, count] of [[0, 10], [2, 5], [3, 5]]) {
+    const words = place(
+      [0, [rjmp(14)]],
+      [7, [rjmp(40 - 7 - 1)]],
+      [15, [...setIo(T85.ACSR, AC.ACIE | acis), SEI, LOOP]],
+      [40, [inc(20), RETI]],
+    );
+    await withTiny85(words, (e, a) => {
+      e.avr_analog_input(a, 5, 1000);
+      e.avr_analog_input(a, 4, 500);
+      runClocks(e, a, 50);
+      for (let i = 0; i < 5; i++) {
+        for (const mv of [2000, 500]) {
+          e.avr_analog_input(a, 4, mv);
+          runClocks(e, a, 50);
+        }
+      }
+      assert.equal(e.avr_data_read(a, 20), count, `ACIS ${acis}`);
+      assert.equal(ioRead(e, a, T85.ACSR) & AC.ACI, 0);
+    });
+  }
+  // Without ACIE the flag stays until a one is written to it (p. 120).
+  await withTiny85([sbis(T85.ACSR, 4), rjmp(-2), inp(21, T85.ACSR), ...setIo(T85.ACSR, AC.ACI),
+    inp(22, T85.ACSR), LOOP], (e, a) => {
+    e.avr_analog_input(a, 5, 1000);
+    e.avr_analog_input(a, 4, 500);
+    runClocks(e, a, 50);
+    e.avr_analog_input(a, 4, 2000);
+    runClocks(e, a, 50);
+    assert.equal(e.avr_data_read(a, 21) & AC.ACI, AC.ACI);
+    assert.equal(e.avr_data_read(a, 22) & AC.ACI, 0);
+  });
+});
+
+test('ATtiny85 comparator: ACD switches it off; it wakes the CPU from Idle only', async () => {
+  // ACD = 1 switches the comparator off (16.2.2, p. 120): input changes set no ACI.
+  await withTiny85([...setIo(T85.ACSR, AC.ACD), LOOP], (e, a) => {
+    runClocks(e, a, 10);
+    e.avr_analog_input(a, 5, 1000);
+    for (const mv of [2000, 500, 2000, 500]) {
+      e.avr_analog_input(a, 4, mv);
+      runClocks(e, a, 50);
+    }
+    assert.equal(ioRead(e, a, T85.ACSR) & AC.ACI, 0);
+  });
+  // The comparator is one of the "other I/O" sources that wake Idle only (Table 7-1, p. 34).
+  for (const [sm, wakes] of [[0, true], [1, false], [2, false]]) {
+    const words = place(
+      [0, [rjmp(14)]],
+      [7, [rjmp(40 - 7 - 1)]],
+      [15, [...setIo(T85.ACSR, AC.ACIE), ...setIo(T85.MCUCR, 0x20 | (sm << 3)), SEI, SLEEP, sbi(T85.DDRB, 0), LOOP]],
+      [40, [inc(20), RETI]],
+    );
+    await withTiny85(words, (e, a) => {
+      e.avr_analog_input(a, 5, 1000);
+      e.avr_analog_input(a, 4, 500);
+      runClocks(e, a, 50);
+      assert.equal(e.avr_gpio_state(a, 0), 0, `SM ${sm}: asleep`);
+      e.avr_analog_input(a, 4, 2000);
+      runClocks(e, a, 200);
       assert.equal(e.avr_gpio_state(a, 0) === 1, wakes, `SM ${sm}`);
       assert.equal(e.avr_data_read(a, 20) > 0, wakes, `SM ${sm}`);
     });

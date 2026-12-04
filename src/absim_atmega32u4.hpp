@@ -349,7 +349,7 @@ void atmega32u4_t::st_handle_spmcsr(
     cpu.data[ptr] = x;
 }
 
-void atmega32u4_t::start_tiny_adc()
+void atmega32u4_t::start_tiny_adc(bool triggered, bool continuous)
 {
     const tiny_regs_t& t = tiny();
     if(tiny_adc_busy || !(data[t.adcsra] & 0x80)) return;
@@ -358,23 +358,48 @@ void atmega32u4_t::start_tiny_adc()
         data[t.adcsra] &= ~0x40;
         return;
     }
-    if((data[t.adcsra] & 0x20) && (data[t.adcsrb] & 0x07))
+    if(is_tiny13a() && (data[t.adcsra] & 0x20) && (data[t.adcsrb] & 0x07))
     {
-        // Only free-running auto-trigger mode is implemented.
+        // ATtiny13A: only free-running auto-trigger mode is implemented. The
+        // ATtiny85 converts on ADSC in every auto trigger mode (2586Q 17.4,
+        // p. 125) and on its trigger edges (tiny85_adc_poll_trigger).
         tiny_adc_busy = false;
         return;
     }
     static constexpr uint8_t prescalers[] = { 2, 2, 4, 8, 16, 32, 64, 128 };
     const uint32_t divider = prescalers[data[t.adcsra] & 7];
-    const bool first = tiny_adc_first;
-    const uint32_t sample_half_cycles = first ? 27 : 3; // 13.5 / 1.5 ADC clocks.
-    const uint32_t conversion_adc_cycles = first ? 25 : 13;
+    bool first = tiny_adc_first;
+    uint64_t start = cycle_count;
+    uint32_t sample_half_cycles = first ? 27 : 3; // 13.5 / 1.5 ADC clocks.
+    uint32_t conversion_half_cycles = first ? 50 : 26; // 25 / 13 ADC clocks.
+    if(is_tiny85())
+    {
+        // 2586Q: a REFS change makes the next conversion 25 ADC clocks
+        // (17.13.1, p. 134), timed as a first one (Table 17-1, p. 127).
+        auto& s = tiny85_analog;
+        first = first || s.refs_changed;
+        s.refs_changed = false;
+        if(triggered)
+        {
+            // The trigger resets the prescaler; three CPU clocks of
+            // synchronization; sample at 2 and end at 13.5 ADC clocks (17.5,
+            // p. 126; Table 17-1).
+            s.clock_origin = start;
+            start += t85::TRIGGER_SYNC_CLOCKS;
+        }
+        else if(continuous)
+            start = tiny_adc_end_cycle; // Free running: at once (p. 127).
+        else // The next rising ADC clock edge after ADSC (p. 125).
+            start += divider - (start - s.clock_origin) % divider;
+        sample_half_cycles = first ? 27 : triggered ? 4 : 3;
+        conversion_half_cycles = first ? 50 : triggered ? 27 : 26;
+    }
     tiny_adc_mux = data[t.admux] & t.mux_mask;
     tiny_adc_admux = data[t.admux];
     tiny_adc_sampled = false;
     tiny_adc_busy = true;
-    tiny_adc_sample_cycle = cycle_count + (sample_half_cycles * divider + 1) / 2;
-    tiny_adc_end_cycle = cycle_count + conversion_adc_cycles * divider;
+    tiny_adc_sample_cycle = start + (sample_half_cycles * divider + 1) / 2;
+    tiny_adc_end_cycle = start + conversion_half_cycles * divider / 2;
     peripheral_queue.schedule(tiny_adc_sample_cycle, PQ_ADC);
 }
 
@@ -398,7 +423,18 @@ void atmega32u4_t::update_tiny_adc()
     }
 
     const uint16_t result = tiny_adc_sample & 0x03ff;
-    if(tiny_adc_low_read)
+    if(is_tiny85())
+    {
+        // 2586Q 17.3 (p. 124): after an ADCL read the data registers are
+        // not updated until ADCH is read, and this result is lost; ADIF is
+        // set anyway. The registers present it by the ADLAR in force.
+        if(!tiny_adc_low_read)
+        {
+            tiny85_analog.result = result;
+            tiny85_adc_show();
+        }
+    }
+    else if(tiny_adc_low_read)
     {
         tiny_adc_pending_result = result;
         tiny_adc_result_pending = true;
@@ -425,7 +461,7 @@ void atmega32u4_t::update_tiny_adc()
     if((data[t.adcsra] & 0xa0) == 0xa0 && (data[t.adcsrb] & 7) == 0)
     {
         data[t.adcsra] |= 0x40;
-        start_tiny_adc();
+        start_tiny_adc(false, true);
     }
 }
 
@@ -1396,6 +1432,8 @@ bool atmega32u4_t::advance_peripherals()
         for(;;)
         {
             if(jumperly_blocked) return false;
+            // ATtiny85 ADC auto trigger: flags set since the last poll.
+            if(is_tiny85()) tiny85_adc_poll_trigger();
             auto qi = peripheral_queue.next();
             if(qi.cycle > cycle_count) break;
             if(jumperly_gate && !jumperly_gate(*this, qi.type)) return false;
