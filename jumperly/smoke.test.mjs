@@ -1230,6 +1230,19 @@ for (const chip of [TINY13A, TINY85]) {
     }
   });
 
+  test(`${name} EEPROM ignores EEPM writes while EEPE is set`, async () => {
+    // DS40002307A 5.5.3 (p. 27) and 2586Q 5.5.4 (p. 21): "While EEPE is set, any write to EEPMn will
+    // be ignored". An atomic write (EEPM = 00) is started, then EECR is written with EEPM = 01; the
+    // readback keeps EEPM = 00 and EEPE.
+    await withChip([
+      ldi(16, 0x5a), out(io.EEDR, 16), ldi(16, 4), out(io.EECR, 16), ldi(16, 2), out(io.EECR, 16),
+      ldi(16, 0x10), out(io.EECR, 16), inp(17, io.EECR), LOOP,
+    ], (e, a) => {
+      settle(e, a);
+      assert.equal(e.avr_data_read(a, 17) & 0x32, 0x02);
+    });
+  });
+
   test(`${name} Timer0 sets OCF0A at the timer clock after TCNT0 equals OCR0A`, async () => {
     // DS40002307A 11.5 and Figure 11-10, 2586Q 11.5 (p. 69) and Figure 11-12 (p. 76): the match sets
     // the flag at the next timer clock. Timer0 on clkI/O counts once per cycle; the program reads TCNT0

@@ -435,6 +435,10 @@ void atmega32u4_t::st_handle_tiny_eecr(
         cpu.data[t.eedr] = cpu.eeprom[cpu.tiny_eeprom_address()];
 
     uint8_t value = x & 0x38; // EEPM[1:0] and EERIE.
+    // While EEPE is set, a write to EEPMn is ignored (2586Q 5.5.4, p. 21;
+    // DS40002307A 5.5.3, p. 27).
+    if(cpu.tiny_eeprom_write_pending)
+        value = (cpu.data[ptr] & 0x30) | (x & 0x08);
     if(cpu.tiny_eeprom_master_enable_until > cpu.cycle_count)
         value |= 0x04;
     if(cpu.tiny_eeprom_write_pending)
