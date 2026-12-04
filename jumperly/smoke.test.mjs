@@ -1102,7 +1102,7 @@ for (const chip of [TINY13A, TINY85]) {
   test(`${name} Timer0 drives OC0A and reports PWM timing`, async () => {
     // Fast PWM, non-inverting OC0A, clkI/O without prescaling: f = fclk / 256 (DS40002307A 11.7.3,
     // 2586Q 11.7.3, p. 74). OCR0A is double buffered in PWM modes; the 0x7f written after the start
-    // takes over at BOTTOM (DS40002307A Figure 11-6, 2586Q Figure 11-8, p. 74).
+    // takes over at BOTTOM (DS40002307A Figure 11-6, 2586Q Figure 11-8, p. 73).
     await withChip([
       ldi(16, 0x83), out(io.TCCR0A, 16), ldi(16, 1), out(io.TCCR0B, 16),
       ldi(16, 0x7f), out(io.OCR0A, 16), sbi(io.DDRB, 0), LOOP,
@@ -1120,7 +1120,7 @@ for (const chip of [TINY13A, TINY85]) {
 
   test(`${name} phase-correct Timer0 PWM changes OC0A on both count directions`, async () => {
     // Phase correct PWM, non-inverting OC0A, TOP = 0xff: f = fclk / 510 (2586Q 11.7.4, p. 75). The
-    // buffered OCR0A takes over at TOP (DS40002307A Figure 11-7, 2586Q Figure 11-9, p. 76).
+    // buffered OCR0A takes over at TOP (DS40002307A Figure 11-7, 2586Q Figure 11-9, p. 75).
     await withChip([
       ldi(16, 0x81), out(io.TCCR0A, 16), ldi(16, 1), out(io.TCCR0B, 16),
       ldi(16, 0x7f), out(io.OCR0A, 16), sbi(io.DDRB, 0), LOOP,
@@ -1406,7 +1406,7 @@ test('ATtiny85 Timer0 counts T0 on PB2', async () => {
 
 test('ATtiny85 EEPROM high address', async () => {
   // 2586Q 5.5.1 (p. 20): EEAR8 is EEARH bit 0, bits 7:1 are reserved and read zero; 512 bytes, 0x000
-  // to 0x1ff (5.3, p. 16). Writes as in the 5.3.5 example (p. 17): SBI EEMPE, then SBI EEPE; EERE reads
+  // to 0x1ff (5.3, p. 16). Writes as in the 5.3.5 example (p. 18): SBI EEMPE, then SBI EEPE; EERE reads
   // the addressed byte (5.5.4, p. 22). 0x1ff and 0x0ff differ only in EEAR8.
   const address = (value) => [ldi(16, value >> 8), out(T85.EEARH, 16), ldi(16, value & 0xff), out(T85.EEARL, 16)];
   const write = (at, value) => [
@@ -1515,6 +1515,28 @@ test('ATtiny85 watchdog is independent of CLKPR', async () => {
     assert.equal(e.avr_data_read(a, T85.WDTCR + 0x20), 0x60);
     assert.equal(periods.length, 1);
     assert.ok(Math.abs(periods[0] - 32768000) <= 256, `${periods}`);
+  });
+});
+
+test('ATtiny85 watchdog safety reset with interrupts globally disabled', async () => {
+  // 2586Q 8.5.2 (p. 45-46): with WDE set, WDIE is cleared by hardware at the time-out, so the next
+  // time-out resets whether or not the interrupt was served. Here SREG I stays clear: the first
+  // time-out sets WDIF and does not reset; the second
+  // resets the chip and sets WDRF (8.5.1, p. 44-45).
+  const words = place(
+    [0, [rjmp(14)]],
+    [15, [sbi(T85.DDRB, 0), ldi(16, 0x48), out(T85.WDTCR, 16), LOOP]],
+  );
+  await withTiny85(words, (e, a) => {
+    e.avr_run(a, 1000);
+    assert.equal(e.avr_gpio_state(a, 0), 1);
+    e.avr_run(a, 150000); // Past the first time-out at 128000 source clocks, before the second.
+    assert.equal(e.avr_gpio_state(a, 0), 1); // No reset.
+    assert.equal(e.avr_data_read(a, T85.WDTCR + 0x20) & 0x88, 0x88); // WDIF and WDE.
+    assert.equal(e.avr_data_read(a, T85.MCUSR + 0x20) & 0x08, 0);
+    e.avr_run(a, 150000); // Past the second time-out.
+    assert.equal(e.avr_gpio_state(a, 0), 0); // Reset: DDRB cleared.
+    assert.equal(e.avr_data_read(a, T85.MCUSR + 0x20), 0x09);
   });
 });
 
