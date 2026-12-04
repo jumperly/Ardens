@@ -1043,7 +1043,11 @@ ARDENS_FORCEINLINE void atmega32u4_t::check_all_interrupts()
                 if((wdtcr & 0x08) && !(wdtcr & 0x80)) wdtcr &= ~0x40;
                 return true;
             }
-            return check_interrupt(vector, 0x10, adcsra);
+            if(vector == t.adc_vect) return check_interrupt(vector, 0x10, adcsra);
+            // Every requested vector is one of the sources above; a vector
+            // added to the requests needs its own case here.
+            assert(false);
+            return false;
         };
         for(uint8_t vector = 0; pending != 0; ++vector, pending >>= 1)
             if((pending & 1) && serve(vector)) return;
