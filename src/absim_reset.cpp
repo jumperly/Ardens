@@ -25,9 +25,9 @@ void atmega32u4_t::reset()
     for(auto& h : ld_handlers) h = nullptr;
     for(auto& h : st_handlers) h = nullptr;
 
-    if(is_tiny13a())
+    if(is_tiny())
     {
-        ld_handlers[0x46] = ld_handle_clkpr;
+        ld_handlers[tiny().clkpr] = ld_handle_clkpr;
         return;
     }
 
@@ -245,11 +245,12 @@ void atmega32u4_t::reset()
 
 void atmega32u4_t::soft_reset(bool power_on)
 {
-    if(is_tiny13a())
+    if(is_tiny())
     {
-        uint8_t cause = power_on ? 0 : data[0x54] & 0x0f;
+        const tiny_regs_t& t = tiny();
+        uint8_t cause = power_on ? 0 : data[t.mcusr] & 0x0f;
         if(power_on) data = {};
-        else std::fill(data.begin(), data.begin() + 0x60, 0);
+        else std::fill(data.begin(), data.begin() + sram_start(), 0);
 
         pc = 0;
         executing_instr_pc = 0;
@@ -265,7 +266,7 @@ void atmega32u4_t::soft_reset(bool power_on)
         autobreaks.reset();
         prev_sreg = 0;
         min_stack = 0xffff;
-        stack_check = 0x60;
+        stack_check = uint32_t(sram_start());
 
         timer0 = {};
         timer0.next_update_cycle = UINT64_MAX;
@@ -301,11 +302,11 @@ void atmega32u4_t::soft_reset(bool power_on)
         if(tiny_eeprom_write_pending)
             peripheral_queue.schedule(tiny_eeprom_done_cycle, PQ_EEPROM);
 
-        data[0x54] = cause;
-        data[0x5d] = 0x9f;
-        data[0x46] = CKDIV8() ? 3 : 0;
-        data[0x51] = 0x6d; // Nominal 9.6 MHz RC calibration; per-die trim is unavailable.
-        data[0x57] = 0;
+        data[t.mcusr] = cause;
+        data[reg::addr::SPL] = uint8_t(data_size() - 1); // RAMEND
+        data[t.clkpr] = CKDIV8() ? 3 : 0;
+        data[t.osccal] = t.osccal_reset;
+        data[t.spmcsr] = 0;
         // The watchdog counter restarts at the reset; it times out only with
         // WDE or WDTIE set (a watchdog reset leaves WDE forced by WDRF).
         update_watchdog_prescaler();

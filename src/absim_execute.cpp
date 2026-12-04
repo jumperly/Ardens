@@ -208,7 +208,7 @@ uint32_t instr_wdr(atmega32u4_t& cpu, avr_instr_t i)
 uint32_t instr_spm(atmega32u4_t& cpu, avr_instr_t i)
 {
     (void)i;
-    if(cpu.is_tiny13a())
+    if(cpu.is_tiny())
     {
         if(cpu.SELFPRGEN())
         {
@@ -642,12 +642,12 @@ uint32_t instr_lpm(atmega32u4_t& cpu, avr_instr_t i)
         }
     }
     cpu.gpr(i.dst) = res;
-    if(cpu.is_tiny13a() && cpu.spm_op == cpu.SPM_OP_BLB_SET && cpu.spm_en_cycles)
+    if(cpu.is_tiny() && cpu.spm_op == cpu.SPM_OP_BLB_SET && cpu.spm_en_cycles)
     {
         cpu.spm_op = cpu.SPM_OP_NONE;
         cpu.spm_en_cycles = 0;
         cpu.spm_busy = false;
-        cpu.data[0x57] = 0;
+        cpu.data[cpu.tiny().spmcsr] = 0;
         cpu.peripheral_queue.reschedule(UINT64_MAX, PQ_SPM);
     }
     cpu.pc += 1;
@@ -1089,14 +1089,14 @@ ARDENS_FORCEINLINE static void write_io_bit(atmega32u4_t& cpu, avr_instr_t i, bo
         cpu.st_ior<merged>(i.dst, set ? i.src : 0);
         return;
     }
-    if(cpu.is_tiny13a())
+    if(cpu.is_tiny())
     {
         // The ATtiny13A's bit-accessible I/O (0x00-0x1F) has its own map:
         // the ATmega flag/PIN addresses below are its ADCSRB, ADCSRA, PCMSK,
         // PINB, DDRB, PORTB and EECR. SBI/CBI change only the specified bit
         // (8126 5.4); on PINB that bit toggles PORTB. ADCSRA and ACSR keep
         // the read-modify-write their flag notes describe (ADIF, ACI).
-        if(data_addr == 0x36)
+        if(data_addr == cpu.tiny().pinb)
         {
             cpu.st_ior<merged>(i.dst, set ? i.src : 0);
             return;
@@ -1335,12 +1335,13 @@ uint32_t instr_ror(atmega32u4_t& cpu, avr_instr_t i)
 
 uint32_t instr_sleep(atmega32u4_t& cpu, avr_instr_t i)
 {
-    if(cpu.is_tiny13a())
+    if(cpu.is_tiny())
     {
         // SE in MCUCR; SM[1:0] = 11 is reserved and, as the reserved modes
         // of the ATmega profiles, does not sleep.
-        const uint8_t mode = (cpu.data[0x55] >> 3) & 3;
-        if((cpu.data[0x55] & 0x20) && mode != 3)
+        const tiny_regs_t& t = cpu.tiny();
+        const uint8_t mode = (cpu.data[t.mcucr] >> 3) & 3;
+        if((cpu.data[t.mcucr] & 0x20) && mode != 3)
         {
             cpu.active = false;
             cpu.sleep328p = true;
@@ -1350,16 +1351,16 @@ uint32_t instr_sleep(atmega32u4_t& cpu, avr_instr_t i)
             {
                 cpu.tiny_adc_busy = false;
                 cpu.tiny_adc_sampled = false;
-                cpu.data[0x26] &= ~0x40;
+                cpu.data[t.adcsra] &= ~0x40;
                 cpu.peripheral_queue.reschedule(UINT64_MAX, PQ_ADC);
             }
-            else if(mode <= 1 && (cpu.data[0x26] & 0x80) && !cpu.tiny_adc_busy)
+            else if(mode <= 1 && (cpu.data[t.adcsra] & 0x80) && !cpu.tiny_adc_busy)
             {
                 // Idle and ADC Noise Reduction start a conversion of an
                 // enabled ADC on entry (8126 7.1.1, 7.1.2).
-                cpu.data[0x26] |= 0x40;
+                cpu.data[t.adcsra] |= 0x40;
                 cpu.start_tiny13a_adc();
-                if(!cpu.tiny_adc_busy) cpu.data[0x26] &= ~0x40;
+                if(!cpu.tiny_adc_busy) cpu.data[t.adcsra] &= ~0x40;
             }
         }
     }
