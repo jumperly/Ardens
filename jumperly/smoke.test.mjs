@@ -1203,6 +1203,33 @@ for (const chip of [TINY13A, TINY85]) {
     });
   });
 
+  test(`${name} EEPROM programming time by EEPM: 3.4 ms atomic, 1.8 ms erase-only and write-only`, async () => {
+    // DS40002307A Table 5-1 (p. 27) and 2586Q Table 5-1 (p. 21): EEPM = 00 is 3.4 ms, 01 (erase only)
+    // and 10 (write only) are 1.8 ms. The CPU runs at oscillator / 8 (cpuHz), so a time t is
+    // t * cpuHz clocks: 1.8 ms is 2160 clocks at 1.2 MHz and 1800 at 1 MHz, 3.4 ms is 4080 and 3400.
+    // From the end of the SBI DDRB,0 marker: LDI, OUT EEMPE (EEPM in the same write), LDI, OUT EEPE
+    // (4 clocks), then the write, at most one SBIC and RJMP round, the SBIC skip and SBI DDRB,1
+    // (11 clocks as in the ATtiny85 3.4 ms test).
+    for (const [eepm, milliseconds] of [[0, 3.4], [1, 1.8], [2, 1.8]]) {
+      const mode = eepm << 4;
+      await withChip([
+        ldi(16, 0x5a), out(io.EEDR, 16), sbi(io.DDRB, 0),
+        ldi(16, mode | 4), out(io.EECR, 16), ldi(16, mode | 2), out(io.EECR, 16),
+        sbic(io.EECR, 1), rjmp(-2), sbi(io.DDRB, 1), LOOP,
+      ], (e, a) => {
+        e.avr_run(a, 1000);
+        assert.equal(e.avr_gpio_state(a, 0), 1);
+        const start = e.avr_cycles(a);
+        e.avr_run(a, 100000);
+        assert.equal(e.avr_gpio_state(a, 1), 1);
+        const clocks = (e.avr_cycles(a) - start) / 8;
+        const expected = Math.round(milliseconds * 1e-3 * cpuHz);
+        assert.ok(clocks >= expected && clocks <= expected + 11,
+          `EEPM ${eepm}: ${clocks} clocks, expected ${expected}`);
+      });
+    }
+  });
+
   test(`${name} Timer0 sets OCF0A at the timer clock after TCNT0 equals OCR0A`, async () => {
     // DS40002307A 11.5 and Figure 11-10, 2586Q 11.5 (p. 69) and Figure 11-12 (p. 76): the match sets
     // the flag at the next timer clock. Timer0 on clkI/O counts once per cycle; the program reads TCNT0

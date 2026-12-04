@@ -453,12 +453,14 @@ void atmega32u4_t::st_handle_tiny_eecr(
         cpu.tiny_eeprom_pending_addr = cpu.tiny_eeprom_address();
         cpu.tiny_eeprom_pending_data = cpu.data[t.eedr];
         cpu.tiny_eeprom_pending_mode = (x >> 4) & 3;
-        // 3.4 ms (2586Q Table 5-1, p. 21; DS40002307A Table 5-1, p. 27) in
-        // CPU clocks: 4080 at the factory 1.2 MHz of the ATtiny13A, 3400 at
-        // the 1 MHz of the ATtiny85. The split erase or write modes take the
-        // same time here, not their 1.8 ms.
+        // Table 5-1 (2586Q p. 21; DS40002307A p. 27): 3.4 ms for the atomic
+        // erase and write (EEPM = 00), 1.8 ms for erase only (01) and write
+        // only (10), counted in units of 0.1 ms: 34 or 18. In CPU clocks at the
+        // factory clock: 4080 and 2160 at the 1.2 MHz of the ATtiny13A, 3400 and
+        // 1800 at the 1 MHz of the ATtiny85.
+        const uint32_t time_units = cpu.tiny_eeprom_pending_mode == 0 ? 34u : 18u;
         cpu.tiny_eeprom_done_cycle = cpu.cycle_count +
-            std::max<uint32_t>(1, cpu.source_clock_hz() / 10000u * 34u / cpu.clock_divider());
+            std::max<uint32_t>(1, cpu.source_clock_hz() / 10000u * time_units / cpu.clock_divider());
         cpu.tiny_eeprom_write_pending = true;
         cpu.tiny_eeprom_master_enable_until = 0;
         value = (value & ~0x04) | 0x02;
