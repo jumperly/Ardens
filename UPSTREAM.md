@@ -73,7 +73,7 @@ timers and watchdog continue while an addressed firmware slave services TWINT.
 Asynchronous Timer2 has no external TOSC source on these board manifests.
 Full bit-waveform bus timing, arbitrary alternate-function mux modes,
 physical USB/ISP, and exact power/fuse behavior remain outside the model.
-ATmega2560 and ATtiny85 require separate profiles.
+ATmega2560 (ID 2), ATtiny13A (ID 3) and ATtiny85 (ID 4) are separate profiles.
 
 The expanded Jumperly ATmega32U4 profile shares the scheduled ADC,
 USART FIFO/ninth-bit and reset/watchdog paths where the silicon permits.
@@ -86,3 +86,18 @@ TWI slave transactions share the deferred firmware-peer protocol. Physical
 USB, analog noise, exact alternate-function combinations, full Timer4
 dead-time/fault behavior and bit-level bus waveforms remain outside the
 verified model.
+
+The ATtiny85 profile (avr_new_device(4), Microchip 2586Q) is an AVR25 device
+with 8 KiB flash, 512 B SRAM and 512 B EEPROM. It models port B with the PINB
+synchronizer, INT0 and PCINT, Timer0 with external T0, Timer1 on the CPU clock
+or the 64/32 MHz PLL with PWM, inverted outputs and dead time, the USI in
+three-wire and two-wire mode (strobe, Timer0 compare or external clock, start
+detector, SCL hold), the ADC with differential pairs and the temperature
+channel, the analog comparator, the 128 kHz watchdog and the Idle, ADC Noise
+Reduction and Power-down sleep modes. avr_set_fuse_low() selects the low fuse
+before loading (0x62: 1 MHz RC/8, 0xE2: 8 MHz RC, 0xF1: 16 MHz PLL). PB5 stays
+RESET with its pull-up; SPM has no effect, as with the factory SELFPRGEN fuse.
+Fuse programming other than that low fuse, BOD (BODS and BODSE are only
+stored), debugWIRE, external clocks, oscillator start-up and PLL lock times are
+outside the model. The I2C and SPI paths to transaction-level parts are host-side pin
+bridges in the monorepo, not part of the core.

@@ -42,6 +42,7 @@ Ardens builds several related targets:
 
 - AVR/ATmega32U4 Arduboy simulation with Arduboy, Arduboy FX, FX dev kit, and Arduboy Mini FX-port modes.
 - Jumperly C ABI also exposes a separate AVR25 ATtiny13A-PU device profile (ID 3): 1 KiB Flash, 64 B SRAM/EEPROM, factory 9.6 MHz RC oscillator divided by CKDIV8 to 1.2 MHz, GPIO, Timer0, ADC, EEPROM and INT0 paths. This is a headless MCU profile, not an Arduboy board or UI; ATtiny13A has no hardware UART, SPI or TWI.
+- Jumperly C ABI also exposes a separate AVR25 ATtiny85 device profile (ID 4): 8 KiB Flash, 512 B SRAM/EEPROM, the factory 8 MHz RC oscillator divided by CKDIV8 to 1 MHz, or 8 MHz RC and 16 MHz PLL through the low fuse set before loading; GPIO with RESET on PB5, INT0 and PCINT, Timer0, Timer1 with the PLL and dead time, USI, ADC with differential pairs, analog comparator, EEPROM, watchdog and sleep. This is a headless MCU profile, not an Arduboy board or UI; ATtiny85 has no hardware UART, SPI or TWI (the USI serves two-wire and three-wire transfers).
 - Program loading from Intel HEX, ELF, `.arduboy` packages, FX `.bin` data, and Ardens snapshots.
 - Debug information support from ELF/DWARF when built with LLVM.
 - Instruction-level profiler with inclusive CPU load and raw cycle count views.
