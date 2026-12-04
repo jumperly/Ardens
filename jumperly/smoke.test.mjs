@@ -585,8 +585,9 @@ const place = (...segments) => {
 // An ATtiny85 conversion asks the host for its code (bus kind 3, arguments MUX | BIN << 4 | IPR << 5
 // and REFS2 << 2 | REFS1 << 1 | REFS0), as the board adapter does. The body's avr_run answers each
 // request with `adc(arg0, arg1)`, records it with the CPU clock it was made at, and runs on with the
-// rest of its budget; `requests` is the body's third argument.
-async function withTiny85(words, body, adc = () => 0) {
+// rest of its budget; `requests` is the body's third argument. `fuseLow`, when given, is set by
+// avr_set_fuse_low before the program is loaded.
+async function withTiny85(words, body, adc = () => 0, fuseLow = undefined) {
   const { instance } = await WebAssembly.instantiate(wasm, {
     env: { emscripten_notify_memory_growth() {} },
     wasi_snapshot_preview1: { random_get: () => 0 },
@@ -595,6 +596,8 @@ async function withTiny85(words, body, adc = () => 0) {
   e._initialize();
   const a = e.avr_new_device(4);
   assert.ok(a, 'avr_new_device(4)');
+  if (fuseLow !== undefined)
+    assert.equal(e.avr_set_fuse_low(a, fuseLow), 1, `low fuse 0x${fuseLow.toString(16)}`);
   const flash = new Uint8Array(8192).fill(255);
   words.forEach((word, index) => {
     flash[index * 2] = word & 0xff;
@@ -1912,6 +1915,163 @@ test('ATtiny85 Timer1 counts the 64 MHz PCK with PCKE and 32 MHz with LSM, whate
       near(e.avr_pwm_freq(a, 1), freq, `${what}: frequency`);
       near(e.avr_pwm_duty(a, 1), 0.5, `${what}: duty`);
     });
+  }
+});
+
+// The clock choice (spec Р17): the low fuse ATTinyCore 1.5.2's "Burn Bootloader" writes for its
+// clock menu (boards.txt:345-352, 377-380): 0x62 for 1 MHz (the factory value, Table 20-5, p. 149),
+// 0xE2 for 8 MHz, 0xF1 for 16 MHz from the PLL. Fuse bits by Table 20-5: CKDIV8 bit 7, CKOUT 6,
+// SUT1:0 5:4, CKSEL3:0 3:0, a programmed bit is zero.
+test('ATtiny85 avr_set_fuse_low takes 0x62, 0xE2 and 0xF1 on the ATtiny85 before avr_load only', async () => {
+  // Fuses are not programmed while the firmware runs: the export sets the low fuse of a chip whose
+  // program is not loaded yet, and refuses other values, other chips and a loaded chip.
+  const { instance } = await WebAssembly.instantiate(wasm, {
+    env: { emscripten_notify_memory_growth() {} },
+    wasi_snapshot_preview1: { random_get: () => 0 },
+  });
+  const e = instance.exports;
+  e._initialize();
+  for (const device of [0, 1, 2, 3]) {
+    const other = e.avr_new_device(device);
+    const before = e.avr_fuse_low(other);
+    assert.equal(e.avr_set_fuse_low(other, 0xe2), 0, `device ${device}`);
+    assert.equal(e.avr_fuse_low(other), before, `device ${device}`);
+    e.avr_delete(other);
+  }
+  const a = e.avr_new_device(4);
+  const flash = new Uint8Array(8192).fill(255);
+  flash.set([0xb8, 0x9a, 0xff, 0xcf]); // SBI DDRB,0; RJMP -1.
+  const p = e.malloc(flash.length);
+  try {
+    for (const value of [0x00, 0x61, 0x72, 0xe1, 0xe3, 0xf0, 0xf2, 0xff, 0x162, 0x1e2])
+      assert.equal(e.avr_set_fuse_low(a, value), 0, `0x${value.toString(16)}`);
+    assert.equal(e.avr_fuse_low(a), 0x62);
+    // Each accepted value takes effect at once, as the power-on that follows programming.
+    for (const [value, hz] of [[0xf1, 16000000], [0xe2, 8000000], [0x62, 1000000]]) {
+      assert.equal(e.avr_set_fuse_low(a, value), 1, `0x${value.toString(16)}`);
+      assert.equal(e.avr_fuse_low(a), value);
+      assert.equal(e.avr_clock_hz(a), hz, `0x${value.toString(16)}`);
+    }
+    new Uint8Array(e.memory.buffer, p, flash.length).set(flash);
+    assert.equal(e.avr_load(a, p, flash.length), 1);
+    assert.equal(e.avr_set_fuse_low(a, 0xe2), 0);
+    assert.equal(e.avr_fuse_low(a), 0x62);
+    assert.equal(e.avr_clock_hz(a), 1000000);
+  } finally {
+    e.free(p);
+    e.avr_delete(a);
+  }
+});
+
+test('ATtiny85 low fuse 0xE2: the 8 MHz RC oscillator, CKDIV8 unprogrammed, divider 1', async () => {
+  // 0xE2 = 1110 0010: CKDIV8 = 1 (unprogrammed), CKOUT = 1, SUT = 10, CKSEL = 0010, the calibrated
+  // internal RC oscillator, 8.0 MHz (Table 6-6, p. 27). Without CKDIV8 CLKPS resets to 0000, divider 1
+  // (6.5.2, p. 32): 8 MHz. RFLB reads the low fuse at Z = 0 (19.6.1-19.6.2, p. 143-144); the PLL is
+  // off (PLLCSR 0, 6.1.5, p. 24). SBI takes two CPU clocks (24, p. 202), two source cycles now.
+  await withTiny85([
+    ldi(31, 0), ldi(30, 0), ldi(16, 0x09), out(T85.SPMCSR, 16), lpm(17),
+    inp(18, T85.CLKPR), inp(19, T85.PLLCSR), sbi(T85.DDRB, 0), sbi(T85.PORTB, 0), LOOP,
+  ], (e, a) => {
+    assert.equal(e.avr_fuse_low(a), 0xe2);
+    assert.equal(e.avr_clock_divider(a), 1);
+    assert.equal(e.avr_clock_hz(a), 8000000);
+    e.avr_run(a, 1000); // Stops when PB0 becomes an output.
+    assert.equal(e.avr_gpio_state(a, 0), 1);
+    assert.equal(e.avr_run(a, 1000), 2);
+    assert.equal(e.avr_gpio_state(a, 0), 2);
+    assert.deepEqual([17, 18, 19].map((r) => e.avr_data_read(a, r)), [0xe2, 0, 0]);
+  }, undefined, 0xe2);
+});
+
+test('ATtiny85 low fuse 0xF1: the CPU runs from the PLL at 16 MHz; PLLE reads one, LSM cannot be set, Timer1 still counts PCK', async () => {
+  // 0xF1 = 1111 0001: CKDIV8 = 1, CKOUT = 1, SUT = 11, CKSEL = 0001, the high frequency PLL clock: the
+  // 64 MHz PLL divided by four, 16 MHz (6.2.2, Table 6-4, p. 26); CLKPS resets to 0000 (6.5.2). With
+  // the PLL as the system clock PLLE "is always 1" and LSM "can not be set" (12.3.9, p. 94; 6.1.5,
+  // p. 24); PCKE sets without a PLLE write, the PLL having been enabled earlier, and PLOCK comes with
+  // PLLE (spec Р10). PCK stays 64 MHz (6.1.5): CS1 = 0001 on PCK counts 64 / 16 = 4 per CPU clock, so
+  // two TCNT1 reads two clocks apart differ by 8, and fPWM = PCK / (OCR1C + 1) = 250 kHz at OCR1C =
+  // 255 (12.2.2, p. 87; Table 12-3, p. 88).
+  await withTiny85([
+    inp(1, T85.PLLCSR), ...setIo(T85.PLLCSR, 0), inp(2, T85.PLLCSR),
+    ...setIo(T85.PLLCSR, T1.PCKE), inp(3, T85.PLLCSR),
+    ...setIo(T85.PLLCSR, T1.LSM | T1.PCKE | T1.PLLE), inp(4, T85.PLLCSR), inp(5, T85.CLKPR),
+    ...setIo(T85.OCR1A, 128), ...setIo(T85.TCCR1, 1), inp(6, T85.TCNT1), NOP, inp(7, T85.TCNT1),
+    ...setIo(T85.TCCR1, T1.PWM1A | T1.COM1A1 | 1), ...setIo(T85.DDRB, 0x02), LOOP,
+  ], (e, a) => {
+    assert.equal(e.avr_fuse_low(a), 0xf1);
+    assert.equal(e.avr_clock_divider(a), 1);
+    assert.equal(e.avr_clock_hz(a), 16000000);
+    runClocks(e, a, 2000);
+    assert.deepEqual([1, 2, 3, 4, 5].map((r) => e.avr_data_read(a, r)), [0x03, 0x03, 0x07, 0x07, 0]);
+    assert.equal((e.avr_data_read(a, 7) - e.avr_data_read(a, 6)) & 0xff, 8);
+    near(e.avr_pwm_freq(a, 1), 250000, 'PCK: frequency');
+    near(e.avr_pwm_duty(a, 1), 0.5, 'PCK: duty');
+  }, undefined, 0xf1);
+  // Without PCKE Timer1 counts CK, the 16 MHz system clock: one count a clock, and fPWM = 16 MHz / 256
+  // = 62.5 kHz (12.2.2, p. 87). avr_run counts cycles of the 16 MHz source: SBI is two of them.
+  await withTiny85([
+    ...setIo(T85.OCR1A, 128), ...setIo(T85.TCCR1, 1), inp(6, T85.TCNT1), NOP, inp(7, T85.TCNT1),
+    ...setIo(T85.TCCR1, T1.PWM1A | T1.COM1A1 | 1), ...setIo(T85.DDRB, 0x02), sbi(T85.DDRB, 0), LOOP,
+  ], (e, a) => {
+    runClocks(e, a, 100);
+    assert.equal((e.avr_data_read(a, 7) - e.avr_data_read(a, 6)) & 0xff, 2);
+    near(e.avr_pwm_freq(a, 1), 62500, 'CK: frequency');
+    near(e.avr_pwm_duty(a, 1), 0.5, 'CK: duty');
+  }, undefined, 0xf1);
+  await withTiny85([sbi(T85.DDRB, 0), sbi(T85.PORTB, 0), LOOP], (e, a) => {
+    e.avr_run(a, 1000);
+    assert.equal(e.avr_gpio_state(a, 0), 1);
+    assert.equal(e.avr_run(a, 1000), 2);
+    assert.equal(e.avr_gpio_state(a, 0), 2);
+  }, undefined, 0xf1);
+});
+
+test('ATtiny85 low fuse 0xF1: the watchdog keeps its 128 kHz time at the 16 MHz PLL clock', async () => {
+  // 2586Q 8.4 (p. 42): the watchdog counts its own 128 kHz oscillator; WDP = 0 is 2K cycles, 16 ms
+  // (Table 8-3, p. 46): 256000 cycles of the 16 MHz source, within one CPU clock.
+  await withTiny85(wdtProgram(undefined, [0x40]), (e, a) => {
+    const periods = togglePeriods(e, a, 2);
+    assert.equal(periods.length, 2);
+    for (const period of periods) assert.ok(Math.abs(period - 256000) <= 1, `${periods}`);
+  }, undefined, 0xf1);
+});
+
+test('ATtiny85 Timer1 on PCK keeps the PCK rate when CLKPR changes while it runs', async () => {
+  // PCK is 64 MHz whatever CLKPR divides the system clock by (6.1.5, p. 24; 12.3.9, p. 94); CS1 = 0011
+  // counts PCK / 4 (Table 12-5, p. 89), PSR1 resets the prescaler first (12.3.2, p. 91). Reads two CPU
+  // clocks apart before the change (IN, NOP, IN) differ by 2 x PCK per clock / 4, after it (four NOPs
+  // later, out of the switching time) by the same at the new clock. Across the change (IN r2 ... IN r3)
+  // four clocks run at the old rate - IN, LDI, LDI and the OUT that sets CLKPCE - and the clock of the
+  // OUT that writes CLKPS lasts between the new and the old period: the switch takes T1 + T2 to T1 +
+  // 2 x T2 and no intermediate frequency is above either (6.3.1, p. 30). The model counts that clock
+  // at the new rate (facts 12.1, "Два домена тактов": the writing instruction counts under the new
+  // value, at most one instruction of error per write).
+  const cases = [
+    // Factory 0x62: 8 MHz RC / 8 = 1 MHz, 64 PCK a clock; CLKPS = 0000: 8 MHz, 8 PCK a clock.
+    { fuse: 0x62, clkps: 0, hz: 8000000, before: 64, after: 8 },
+    // 0xF1: 16 MHz PLL clock / 1, 4 PCK a clock; CLKPS = 0011: 2 MHz, 32 PCK a clock.
+    { fuse: 0xf1, clkps: 3, hz: 2000000, before: 4, after: 32 },
+  ];
+  for (const { fuse, clkps, hz, before, after } of cases) {
+    await withTiny85([
+      ...setIo(T85.PLLCSR, T1.PLLE), ...setIo(T85.PLLCSR, T1.PCKE | T1.PLLE),
+      ...setIo(T85.GTCCR, T1.PSR1), ...setIo(T85.TCCR1, 3),
+      inp(1, T85.TCNT1), NOP, inp(2, T85.TCNT1),
+      ldi(16, 0x80), ldi(17, clkps), out(T85.CLKPR, 16), out(T85.CLKPR, 17),
+      inp(3, T85.TCNT1), NOP, NOP, NOP, NOP, inp(4, T85.TCNT1), NOP, inp(5, T85.TCNT1), LOOP,
+    ], (e, a) => {
+      settle(e, a);
+      const what = `fuse 0x${fuse.toString(16)}`;
+      assert.equal(e.avr_clock_hz(a), hz, what);
+      const [r1, r2, r3, r4, r5] = [1, 2, 3, 4, 5].map((r) => e.avr_data_read(a, r));
+      assert.equal((r2 - r1) & 0xff, (2 * before) / 4, `${what}: before`);
+      assert.equal((r5 - r4) & 0xff, (2 * after) / 4, `${what}: after`);
+      const across = (r3 - r2) & 0xff;
+      const low = (4 * before + Math.min(before, after)) / 4;
+      const high = (4 * before + Math.max(before, after)) / 4;
+      assert.ok(across >= low && across <= high, `${what}: across ${across}, datasheet ${low}...${high}`);
+      assert.equal(across, (4 * before + after) / 4, `${what}: across (the model's reading)`);
+    }, undefined, fuse);
   }
 });
 

@@ -467,6 +467,9 @@ struct tiny_regs_t
     uint16_t eeprom_mask;
     // Undivided system clock source.
     uint32_t oscillator_hz;
+    // Undivided system clock when the low fuse selects the PLL (CKSEL =
+    // 0001); 0 on a chip without that clock option.
+    uint32_t pll_clock_hz;
 };
 
 // ATtiny13A, DS40002307A (8126): register summary, interrupt vectors and the
@@ -572,6 +575,8 @@ constexpr tiny_regs_t tiny85_regs()
     r.signature[0] = 0x1e; r.signature[1] = 0x93; r.signature[2] = 0x0b;
     r.eeprom_mask = 0x1ff; // 512 bytes
     r.oscillator_hz = 8000000;
+    // The 64 MHz PLL divided by four (6.2.2, Table 6-4, p. 26).
+    r.pll_clock_hz = 16000000;
     return r;
 }
 
@@ -1057,8 +1062,17 @@ struct atmega32u4_t
         return 1u << std::min<unsigned>(data[is_tiny() ? tiny().clkpr : reg::addr::CLKPR] & 15, 8);
     }
     // The undivided system clock that CLKPR divides: the 16 MHz crystal of
-    // the ATmega boards or the tiny chip's RC oscillator.
-    uint32_t source_clock_hz() const { return is_tiny() ? tiny().oscillator_hz : 16000000u; }
+    // the ATmega boards, the tiny chip's RC oscillator, or the ATtiny85's
+    // PLL when its low fuse selects it.
+    uint32_t source_clock_hz() const
+    {
+        if(!is_tiny()) return 16000000u;
+        return tiny85_pll_clock() ? tiny().pll_clock_hz : tiny().oscillator_hz;
+    }
+    // CKSEL = 0001: the PLL is the ATtiny85's system clock (2586Q Table 6-1,
+    // p. 25; 6.2.2, p. 26). The low fuse changes only before a program is
+    // loaded (avr_set_fuse_low), so this holds for a whole run.
+    bool tiny85_pll_clock() const { return is_tiny85() && CLKSEL() == 0x1; }
     void enter_sleep328p();
     void leave_sleep328p();
     bool sleep328p_wake_allowed(uint8_t vector) const;

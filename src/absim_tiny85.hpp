@@ -72,8 +72,7 @@ void atmega32u4_t::tiny85_timer1_reset()
     // zero. With the PLL as the system clock (CKSEL = 0001, Table 6-1) PLLE
     // always reads one (12.3.9, p. 94); PLOCK follows it (spec Р10).
     data[t85::OCR1C] = 0xff;
-    const bool pll_clock = (fuse_lo & 0x0f) == 0x01;
-    data[t85::PLLCSR] = pll_clock ? t85::PLLE | t85::PLOCK : 0;
+    data[t85::PLLCSR] = tiny85_pll_clock() ? t85::PLLE | t85::PLOCK : 0;
     tiny85_t1 = {};
     tiny85_t1.last_cycle = cycle_count;
     tiny85_timer1_schedule();
@@ -87,8 +86,10 @@ void atmega32u4_t::tiny85_timer1_reset()
 // asynchronous mode (PCKE) it counts PCK, 64 MHz or 32 MHz with LSM, which
 // the PLL makes from the RC oscillator and CLKPR does not divide: the
 // elapsed CPU clocks are converted at the CLKPR divider in force while they
-// ran, the remainder carried over, so a CLKPR change neither gains nor loses
-// PCK clocks. The synchronization registers between the domains (Figure
+// ran into cycles of the undivided system clock (the 8 MHz RC oscillator, or
+// the 16 MHz PLL clock with CKSEL = 0001, 6.2.2) and from there into PCK
+// clocks, the remainder carried over, so a CLKPR change neither gains nor
+// loses PCK clocks. The synchronization registers between the domains (Figure
 // 12-2, p. 84; 12.3.3, p. 91) delay TCNT1, the flags and written values by
 // one or two clocks; that delay is not modelled, and neither is the PLL lock
 // time: PLOCK comes with PLLE (spec Р10).
@@ -218,7 +219,7 @@ bool atmega32u4_t::st_tiny85_timer1(uint16_t ptr, uint8_t x)
         // the PLL has been enabled earlier"; with the PLL as the system clock
         // PLLE always reads one and LSM cannot be set; bits 6:3 read zero.
         // PLOCK comes with PLLE (spec Р10).
-        const bool pll_clock = (fuse_lo & 0x0f) == 0x01;
+        const bool pll_clock = tiny85_pll_clock();
         const bool plle = (x & t85::PLLE) || pll_clock;
         const bool pcke = (x & t85::PCKE) && (data[ptr] & t85::PLLE);
         const bool lsm = (x & t85::LSM) && !pll_clock;

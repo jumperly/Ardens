@@ -1648,6 +1648,21 @@ uint32_t avr_program_size(Avr* a) { return uint32_t(a->cpu.program_size()); }
 uint32_t avr_data_size(Avr* a) { return uint32_t(a->cpu.data_size()); }
 uint32_t avr_eeprom_size(Avr* a) { return uint32_t(a->cpu.eeprom_size()); }
 uint32_t avr_fuse_low(Avr* a) { return a->cpu.fuse_lo; }
+// The ATtiny85's low fuse as ATTinyCore 1.5.2's "Burn Bootloader" programs it
+// for its clock menu (boards.txt:345-352, 377-380): 0x62 the factory 1 MHz
+// (the 8 MHz RC oscillator with CKDIV8), 0xE2 8 MHz (the RC oscillator
+// undivided), 0xF1 16 MHz (the PLL clock, CKSEL = 0001; 2586Q 6.2.2, Table
+// 6-4, p. 26). Fuses are programmed while no firmware runs: only before
+// avr_load, and the chip comes up with them as after a power-on. 0 for any
+// other value, another chip or a loaded program.
+int avr_set_fuse_low(Avr* a, uint32_t value) {
+    if(!a->cpu.is_tiny85() || a->cpu.program_loaded) return 0;
+    if(value != 0x62 && value != 0xe2 && value != 0xf1) return 0;
+    a->cpu.fuse_lo = uint8_t(value);
+    a->cpu.soft_reset(true);
+    a->reset_ports();
+    return 1;
+}
 uint32_t avr_fuse_high(Avr* a) { return a->cpu.fuse_hi; }
 uint32_t avr_signature_byte(Avr* a, uint32_t index) {
     return index < 3 ? a->cpu.signature_byte(uint8_t(index)) : 0;
