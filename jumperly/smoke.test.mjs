@@ -475,8 +475,14 @@ const T13 = { ADCSRB: 0x03, DIDR0: 0x14, TCCR0A: 0x2f, PINB: 0x16, DDRB: 0x17, P
 const ldi = (d, k) => 0xe000 | ((k & 0xf0) << 4) | ((d - 16) << 4) | (k & 0x0f);
 const out = (io, r) => 0xb800 | ((io & 0x30) << 5) | (r << 4) | (io & 0x0f);
 const inp = (d, io) => 0xb000 | ((io & 0x30) << 5) | (d << 4) | (io & 0x0f);
-const sbi = (io, b) => 0x9a00 | (io << 3) | b;
-const cbi = (io, b) => 0x9800 | (io << 3) | b;
+// SBI, CBI, SBIS and SBIC address only I/O 0-31; a larger address would encode another instruction.
+const lowIo = (name, io) => {
+  if (!Number.isInteger(io) || io < 0 || io > 31)
+    throw new RangeError(`${name}: I/O address ${io} is outside 0-31 (SBI, CBI, SBIS and SBIC reach 0x00-0x1F)`);
+  return io;
+};
+const sbi = (io, b) => 0x9a00 | (lowIo('sbi', io) << 3) | b;
+const cbi = (io, b) => 0x9800 | (lowIo('cbi', io) << 3) | b;
 const NOP = 0x0000;
 const LOOP = 0xcfff;
 
@@ -567,7 +573,7 @@ const T85 = {
 const T85_RESERVED = [0x00, 0x01, 0x02, 0x09, 0x0a, 0x0b, 0x0c, 0x19, 0x1a, 0x1b, 0x36, 0x3c];
 const rjmp = (k) => 0xc000 | (k & 0x0fff);
 const rcall = (k) => 0xd000 | (k & 0x0fff);
-const sbis = (io, b) => 0x9b00 | (io << 3) | b;
+const sbis = (io, b) => 0x9b00 | (lowIo('sbis', io) << 3) | b;
 const inc = (d) => 0x9403 | (d << 4);
 const lpm = (d) => 0x9004 | (d << 4); // LPM Rd, Z
 const SEI = 0x9478;
@@ -1115,7 +1121,7 @@ test('ATtiny85 SPM has no effect with the factory SELFPRGEN fuse', async () => {
 // 6.5.2, p. 32). The ATtiny13A names its flag and mask registers TIFR0 and TIMSK0 (OCF0A bit 2, OCF0B
 // bit 3, TOV0 bit 1); the ATtiny85 shares TIFR and TIMSK with Timer1, with OCF0A at bit 4, OCF0B at bit 3
 // and TOV0 at bit 1 (11.9.8, p. 81-82).
-const sbic = (io, b) => 0x9900 | (io << 3) | b;
+const sbic = (io, b) => 0x9900 | (lowIo('sbic', io) << 3) | b;
 const SLEEP = 0x9588;
 const TINY13A = {
   name: 'ATtiny13A', withChip: withTiny, eeprom: 64, oscillator: 9600000,
@@ -2060,10 +2066,10 @@ test('ATtiny85 Timer1 on PCK keeps the PCK rate when CLKPR changes while it runs
   // clocks apart before the change (IN, NOP, IN) differ by 2 x PCK per clock / 4, after it (four NOPs
   // later, out of the switching time) by the same at the new clock. Across the change (IN r2 ... IN r3)
   // four clocks run at the old rate - IN, LDI, LDI and the OUT that sets CLKPCE - and the clock of the
-  // OUT that writes CLKPS lasts between the new and the old period: the switch takes T1 + T2 to T1 +
-  // 2 x T2 and no intermediate frequency is above either (6.3.1, p. 30). The model counts that clock
-  // at the new rate (facts 12.1, "Два домена тактов": the writing instruction counts under the new
-  // value, at most one instruction of error per write).
+  // OUT that writes CLKPS lasts between the new and the old period. That range is derived from 6.3.1
+  // (p. 30), not datasheet text: it only gives the switching time T1 + T2 to T1 + 2 x T2 for two
+  // edges. The model counts that clock at the new rate (facts 12.1, "Два домена тактов"); its error
+  // at such a switch can exceed one instruction.
   const cases = [
     // Factory 0x62: 8 MHz RC / 8 = 1 MHz, 64 PCK a clock; CLKPS = 0000: 8 MHz, 8 PCK a clock.
     { fuse: 0x62, clkps: 0, hz: 8000000, before: 64, after: 8 },
@@ -2135,7 +2141,9 @@ test('ATtiny85 PRTIM1 stops Timer1, which then continues from where it stopped',
     inp(2, T85.TCNT1), ...setIo(T85.PRR, 0), inp(3, T85.TCNT1), LOOP], (e, a) => {
     settle(e, a);
     const [r1, r2, r3] = [1, 2, 3].map((r) => e.avr_data_read(a, r));
-    assert.equal(r2, r1);
+    assert.equal(r2, r1); // the freeze check is the datasheet-derived part (7.5.2)
+    // The lower bound of 1 is the model counting the writing instruction's own cycle; silicon may read
+    // 0 here because of the 1-2 clock synchronisation.
     assert.ok(r3 - r2 >= 1 && r3 - r2 <= 2, `${r1} ${r2} ${r3}`);
   });
 });
