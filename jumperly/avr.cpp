@@ -1287,8 +1287,10 @@ struct Avr {
             analog_mv[cpu.tiny85_comparator_negative()]);
     }
     // ATtiny85 USI pad edges at the instruction boundary (absim_tiny85.hpp),
-    // after the inputs the host set since the last one. A change of the USI's
-    // own outputs (latch, SCL hold) is fed back to the pads once.
+    // after the inputs the host set since the last one. A change the USI sees
+    // may change its own outputs (latch, SCL hold): the pads are refreshed
+    // (refresh_tiny_inputs) and shown to the USI again, for at most two
+    // rounds, each made only when the USI saw a change in the one before.
     void refresh_tiny85_usi() {
         if(!cpu.is_tiny85()) return;
         for(unsigned pass = 0; pass < 2 && cpu.tiny85_usi_pads(cpu.tiny_pad_levels); ++pass)

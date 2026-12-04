@@ -2504,9 +2504,11 @@ test('ATtiny85 USI three-wire, SPI.cpp clockoutUSI', async () => {
   // USICR | USITC; USISR = USIOIF; USIDR = data; 16 times USICR = tmp (the _delay_loop_1 between the
   // writes only stretches the time); return USIDR. Mode 0 (15.3.1, p. 110): DI is sampled at rising
   // USCK edges and DO changes at falling ones, so DO shows 0xA5 MSB first at the rising edges. USITC
-  // toggles PORTB2 (p. 118); with USICS1 = USICLK = 1 it also clocks the counter (Table 15-2), which
-  // overflows after 16 strobes: USIOIF (p. 116), and USIBR gets USIDR (p. 115). In three-wire mode
-  // every USCK edge sets USISIF (p. 115).
+  // toggles PORTB2 (p. 118). USICLK reads as zero (p. 118), so tmp and every USICR = tmp have
+  // USICLK = 0: with USICS1 = 1 the counter counts the external USCK edges, both of them (Table 15-2),
+  // here the 16 edges the toggles make on the output pin, not the strobes. It overflows after the
+  // 16th: USIOIF (p. 116), and USIBR gets USIDR (p. 115). In three-wire mode every USCK edge sets
+  // USISIF (p. 115).
   const words = [
     ...setIo(T85.USICR, USI.WM0 | USI.CS1 | USI.CLK), sbi(T85.DDRB, 2), sbi(T85.DDRB, 1), cbi(T85.DDRB, 0),
     inp(17, T85.USICR), ori(17, USI.TC), ...setIo(T85.USISR, USI.OIF), ...setIo(T85.USIDR, 0xa5),
@@ -2530,8 +2532,10 @@ test('ATtiny85 USI three-wire, SPI.cpp clockoutUSI', async () => {
 test('ATtiny85 USI three-wire, mode 1 (USICS0)', async () => {
   // SPI_MODE1 adds USICS0 (ATC SPI.h:413-414). Mode 1 uses the opposite edges (15.3.1, p. 110): DI
   // is sampled at falling USCK edges and DO changes at rising ones, so DO shows 0xA5 MSB first at the
-  // falling edges. 16 USITC strobes overflow the counter; USIOIE requests USI_OVF, vector 0x000E,
-  // whose handler counts in r23 and clears USIOIF by writing one (the vector does not, p. 116).
+  // falling edges. The 16 USCK edges of the USITC toggles overflow the counter, which counts both
+  // external edges (USICLK reads as zero, so tmp leaves it 0: Table 15-2, p. 118); USIOIE requests
+  // USI_OVF, vector 0x000E, whose handler counts in r23 and clears USIOIF by writing one (the vector
+  // does not, p. 116).
   const words = usiProgram([
     ...setIo(T85.USICR, USI.OIE | USI.WM0 | USI.CS1 | USI.CS0 | USI.CLK),
     sbi(T85.DDRB, 2), sbi(T85.DDRB, 1), cbi(T85.DDRB, 0), SEI,
@@ -2827,13 +2831,16 @@ test('ATtiny85 USI data collision (USIDC)', async () => {
 test('ATtiny85 PRUSI stops the USI', async () => {
   // PRUSI shuts the USI down by stopping its clock (7.5.2, p. 38). Software strobe (USICS = 00):
   // USICLK shifts USIDR and steps the counter (Table 15-2); under PRUSI two strobes and a USITC change
-  // nothing (facts 12.1). Cleared again, two strobes take the counter from 14 through 15 to 0 (USIOIF)
-  // and shift two ones from DI (PB0 high): 0x81 -> 0x03 -> 0x07.
+  // nothing (facts 12.1). A stopped module's registers can not be read (7.3, p. 36), so they are read
+  // once PRUSI is cleared, which puts the module in the same state as before the shutdown: the
+  // counter still 14, USIDR 0x81, PORTB2 0. Then two strobes take the counter from 14 through 15 to 0
+  // (USIOIF) and shift two ones from DI (PB0 high): 0x81 -> 0x03 -> 0x07.
   const words = [
     sbi(T85.DDRB, 2), ...setIo(T85.USICR, USI.WM0), ...setIo(T85.USIDR, 0x81), ...setIo(T85.USISR, 0x0e),
     ...setIo(T85.PRR, USI.PRUSI), ldi(17, USI.WM0 | USI.CLK), out(T85.USICR, 17), out(T85.USICR, 17),
-    ...setIo(T85.USICR, USI.WM0 | USI.TC), inp(20, T85.USISR), inp(21, T85.USIDR), inp(22, T85.PORTB),
-    ...setIo(T85.PRR, 0), out(T85.USICR, 17), out(T85.USICR, 17), inp(23, T85.USISR), inp(24, T85.USIDR), LOOP,
+    ...setIo(T85.USICR, USI.WM0 | USI.TC), ...setIo(T85.PRR, 0),
+    inp(20, T85.USISR), inp(21, T85.USIDR), inp(22, T85.PORTB),
+    out(T85.USICR, 17), out(T85.USICR, 17), inp(23, T85.USISR), inp(24, T85.USIDR), LOOP,
   ];
   await withTiny85(words, (e, a) => {
     e.avr_gpio_input(a, 0, 1);
