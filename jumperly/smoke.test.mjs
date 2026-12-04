@@ -925,7 +925,9 @@ test('ATtiny85 I/O map: register summary addresses, reserved ones read zero and 
     [T85.GPIOR1, 0x5a, 0x5a],
     [T85.GPIOR2, 0xff, 0xff],
     [T85.PRR, 0xff, 0x0f], // 7.5.2 (p. 38): bits 7:4 reserved
-    [T85.MCUCR, 0x84, 0x84], // 7.5.1 (p. 37): BODS and BODSE are kept
+    // BODS and BODSE are stored as written, a modelling choice: 7.5.1 (p. 37) sets BODS by a timed
+    // sequence and clears it three cycles later, which the model does not do.
+    [T85.MCUCR, 0x84, 0x84],
     [T85.OSCCAL, 0xa5, 0xa5], // 6.5.1 (p. 31): CAL7:0
     [T85.TIMSK, 0xff, 0x7e], // 11.9.7 (p. 81), 12.3.7 (p. 92): bits 7 and 0 reserved
     [T85.GTCCR, 0x7e, 0x70], // 12.3.2 (p. 90-91): FOC1B, FOC1A and PSR1 read zero

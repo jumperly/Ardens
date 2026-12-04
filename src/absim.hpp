@@ -523,7 +523,11 @@ constexpr tiny_regs_t tiny85_regs()
     // FOC1A and PSR1 read zero. PSR0 is handled as on the ATtiny13A.
     r.gtccr_mask = 0xf0;
     r.osccal_mask = 0xff;
-    r.mcucr_mask = 0xff; // BODS and BODSE are stored (7.5.1, p. 37).
+    // BODS and BODSE are stored as written: a modelling choice. 7.5.1
+    // (p. 37) sets BODS by a timed sequence with BODSE and clears it three
+    // clock cycles later; the sequence and the self-clear are not modelled
+    // (BOD is off with the factory fuses).
+    r.mcucr_mask = 0xff;
     r.timsk_mask = 0x7e;
     r.spmcsr_mask = 0x3f; // RSIG, CTPB, RFLB, PGWRT, PGERS, SPMEN (19.9.1, p. 145)
     r.sph_mask = 0x03; // SP9:8 (23, p. 200)
@@ -565,10 +569,12 @@ struct atmega32u4_t
     std::array<uint8_t, MAX_DATA_SIZE_BYTES> data;
     avr_device_t device = avr_device_t::atmega32u4;
     bool is_328p() const { return device == avr_device_t::atmega328p; }
-    // The tiny profiles model GPIO, Timer0, ADC, EEPROM, the watchdog and
-    // core interrupts. UART/SPI/TWI/USB, comparator, external ADC/Timer0
-    // clocks and fuse-enabled flash self-programming are intentionally
-    // unsupported.
+    // The tiny profiles share port B, INT0 and pin change interrupts,
+    // Timer0, the ADC, EEPROM, the watchdog, sleep and the clock prescaler.
+    // Neither chip has a UART, an SPI or TWI module or USB. The analog
+    // comparator, Timer1, the PLL and the USI of the ATtiny85 belong in
+    // absim_tiny85.hpp; the ATtiny13A comparator is not modelled. Flash
+    // self-programming is not modelled.
     bool is_tiny13a() const { return device == avr_device_t::attiny13a; }
     bool is_tiny85() const { return device == avr_device_t::attiny85; }
     // Any tiny profile: the shared tiny code paths, which read the chip's
