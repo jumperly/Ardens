@@ -22,6 +22,12 @@ static absim::int_vector_info_t const* prog_vector_info(uint32_t addr)
         if(index < absim::TINY13A_INT_VECTOR_INFO.size())
             return &absim::TINY13A_INT_VECTOR_INFO[index];
     }
+    else if(app.emulator->core_state.cpu.is_tiny85())
+    {
+        const std::size_t index = addr / 2u;
+        if(index < absim::TINY85_INT_VECTOR_INFO.size())
+            return &absim::TINY85_INT_VECTOR_INFO[index];
+    }
     else
     {
         const std::size_t index = addr / 4u;

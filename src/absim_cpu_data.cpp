@@ -64,4 +64,24 @@ std::array<int_vector_info_t, 10> const TINY13A_INT_VECTOR_INFO =
     { "ADC", "ADC Conversion Complete" },
 } };
 
+// ATtiny85, 2586Q Table 9-1.
+std::array<int_vector_info_t, 15> const TINY85_INT_VECTOR_INFO =
+{ {
+    { "RESET", "Reset Vector" },
+    { "INT0", "External Interrupt Request 0" },
+    { "PCINT0", "Pin Change Interrupt Request 0" },
+    { "TIMER1_COMPA", "Timer/Counter1 Compare Match A" },
+    { "TIMER1_OVF", "Timer/Counter1 Overflow" },
+    { "TIMER0_OVF", "Timer/Counter0 Overflow" },
+    { "EE_READY", "EEPROM Ready" },
+    { "ANALOG_COMP", "Analog Comparator" },
+    { "ADC", "ADC Conversion Complete" },
+    { "TIMER1_COMPB", "Timer/Counter1 Compare Match B" },
+    { "TIMER0_COMPA", "Timer/Counter0 Compare Match A" },
+    { "TIMER0_COMPB", "Timer/Counter0 Compare Match B" },
+    { "WDT", "Watchdog Time-out Interrupt" },
+    { "USI_START", "USI START Condition" },
+    { "USI_OVF", "USI Counter Overflow" },
+} };
+
 } // namespace absim

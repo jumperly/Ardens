@@ -12,6 +12,7 @@
 #endif
 #include "absim_sound.hpp"
 #include "absim_usb.hpp"
+#include "absim_tiny85.hpp"
 
 #include <algorithm>
 
@@ -226,7 +227,7 @@ void atmega32u4_t::update_watchdog_prescaler()
     if(wdp > 9) wdp = 9;
 
     // 128 kHz osc divider, in cycles of the undivided system clock: 16 MHz
-    // crystal, or the tiny chip's oscillator (ATtiny13A: 9.6 MHz RC).
+    // crystal, or the tiny chip's oscillator (9.6 MHz or 8 MHz RC).
     watchdog_divider = ((is_tiny() ? tiny().oscillator_hz : 16000000u) / 128000) << (wdp + 11);
 }
 
@@ -285,14 +286,16 @@ void atmega32u4_t::st_handle_spmcsr(
 {
     if(cpu.is_tiny())
     {
-        // ATtiny13A SPMCSR uses RFLB/PGWRT/PGERS/SELFPRGEN at bits 3..0.
-        // Only fuse/lock-byte reads are modelled; flash self-programming is
-        // deliberately left unsupported for this 1 KiB profile.
+        // The tiny SPMCSR has RFLB/PGWRT/PGERS/SPMEN at bits 3..0 (the
+        // ATtiny13A calls SPMEN SELFPRGEN; the ATtiny85 adds CTPB and RSIG).
+        // Only fuse/lock-byte reads are modelled; flash self-programming and
+        // signature row reads are deliberately left unsupported.
         if(cpu.tiny_eeprom_write_pending) return;
-        cpu.spm_op = (x & 0x1f) == 0x09 ? cpu.SPM_OP_BLB_SET : cpu.SPM_OP_NONE;
+        const uint8_t mask = cpu.tiny().spmcsr_mask;
+        cpu.spm_op = (x & mask) == 0x09 ? cpu.SPM_OP_BLB_SET : cpu.SPM_OP_NONE;
         cpu.spm_busy = cpu.spm_op != cpu.SPM_OP_NONE;
         cpu.spm_en_cycles = cpu.spm_busy ? 4 : 0;
-        cpu.data[ptr] = cpu.spm_busy ? (x & 0x1f) : 0;
+        cpu.data[ptr] = cpu.spm_busy ? (x & mask) : 0;
         if(cpu.spm_busy)
             cpu.peripheral_queue.reschedule(cpu.cycle_count + cpu.spm_en_cycles, PQ_SPM);
         return;
@@ -338,7 +341,7 @@ void atmega32u4_t::st_handle_spmcsr(
     cpu.data[ptr] = x;
 }
 
-void atmega32u4_t::start_tiny13a_adc()
+void atmega32u4_t::start_tiny_adc()
 {
     const tiny_regs_t& t = tiny();
     if(tiny_adc_busy || !(data[t.adcsra] & 0x80)) return;
@@ -367,7 +370,7 @@ void atmega32u4_t::start_tiny13a_adc()
     peripheral_queue.schedule(tiny_adc_sample_cycle, PQ_ADC);
 }
 
-void atmega32u4_t::update_tiny13a_adc()
+void atmega32u4_t::update_tiny_adc()
 {
     const tiny_regs_t& t = tiny();
     if(!tiny_adc_busy) return;
@@ -414,11 +417,11 @@ void atmega32u4_t::update_tiny13a_adc()
     if((data[t.adcsra] & 0xa0) == 0xa0 && (data[t.adcsrb] & 7) == 0)
     {
         data[t.adcsra] |= 0x40;
-        start_tiny13a_adc();
+        start_tiny_adc();
     }
 }
 
-void atmega32u4_t::st_handle_tiny13a_eecr(
+void atmega32u4_t::st_handle_tiny_eecr(
     atmega32u4_t& cpu, uint16_t ptr, uint8_t x)
 {
     const tiny_regs_t& t = cpu.tiny();
@@ -455,7 +458,7 @@ void atmega32u4_t::st_handle_tiny13a_eecr(
     cpu.data[ptr] = value;
 }
 
-void atmega32u4_t::update_tiny13a_eeprom()
+void atmega32u4_t::update_tiny_eeprom()
 {
     const tiny_regs_t& t = tiny();
     if(tiny_eeprom_master_enable_until && cycle_count >= tiny_eeprom_master_enable_until)
@@ -480,9 +483,9 @@ void atmega32u4_t::update_tiny13a_eeprom()
     data[t.eecr] &= ~0x02;
 }
 
-void atmega32u4_t::update_tiny13a_timer(uint32_t cycles)
+void atmega32u4_t::update_tiny_timer(uint32_t cycles)
 {
-    // Timer/Counter0 of the ATtiny13A, DS40002307A section 11.
+    // Timer/Counter0 of the tiny chips, DS40002307A and 2586Q section 11.
     const tiny_regs_t& t = tiny();
     const uint8_t tccra = data[t.tccr0a];
     const uint8_t tccrb = data[t.tccr0b];
@@ -819,7 +822,7 @@ void atmega32u4_t::leave_sleep328p()
     if(!sleep328p) return;
     if(is_tiny())
     {
-        // Timer0 stops with clkI/O in update_tiny13a_timer; the ADC and the
+        // Timer0 stops with clkI/O in update_tiny_timer; the ADC and the
         // EEPROM keep their own deadlines, so nothing is shifted.
         sleep328p = false;
         sleep328p_mode = 0;
@@ -975,45 +978,71 @@ ARDENS_FORCEINLINE void atmega32u4_t::check_all_interrupts()
         check_stack_overflow();
         if(wakeup_cycles != 0) return;
 
-        // Checked in the ATtiny13A's vector (priority) order.
+        // The lower the vector address, the higher the priority (8126 and
+        // 2586Q 4.7): the requests are collected by vector number and tried
+        // lowest first. One that cannot wake the chip from its sleep mode is
+        // passed over for the next.
         const tiny_regs_t& t = tiny();
         auto& gifr = data[t.gifr];
         const uint8_t gimsk = data[t.gimsk];
-        const uint8_t mcucr = data[t.mcucr];
         // The INT0 low level is detected asynchronously (9.2): the pad, not
         // the synchronized PINB.
         uint8_t int0 = gifr & 0x40;
-        if(!(mcucr & 3) && !(tiny_pad_levels & t.int0_bit)) int0 = 0x40;
-        if(check_interrupt(t.int0_vect, (gimsk & 0x40) ? int0 : 0, gifr)) return;
-        if(check_interrupt(t.pcint0_vect, (gimsk & 0x20) ? gifr & 0x20 : 0, gifr)) return;
-
+        if(!(data[t.mcucr] & 3) && !(tiny_pad_levels & t.int0_bit)) int0 = 0x40;
         auto& tifr = data[t.tifr];
-        const uint8_t timsk = data[t.timsk];
-        if(check_interrupt(t.tim0_ovf_vect, tifr & timsk & t.tov0, tifr)) return;
-
-        const uint8_t eecr = data[t.eecr];
-        if((eecr & 0x0a) == 0x08)
-        {
-            uint8_t dummy = 1;
-            if(check_interrupt(t.ee_rdy_vect, 1, dummy)) return;
-        }
-
+        const uint8_t timer0 = tifr & data[t.timsk] & (t.tov0 | t.ocf0a | t.ocf0b);
         auto& acsr = data[t.acsr];
-        if((acsr & 0x18) == 0x18 && check_interrupt(t.ana_comp_vect, 0x10, acsr)) return;
-        if(check_interrupt(t.tim0_compa_vect, tifr & timsk & t.ocf0a, tifr)) return;
-        if(check_interrupt(t.tim0_compb_vect, tifr & timsk & t.ocf0b, tifr)) return;
-
-        // WDTIF with WDTIE; in Interrupt and System Reset mode the vector
-        // also clears WDTIE, so the next time-out resets (8126 8.5.2).
         auto& wdtcr = data[t.wdtcr];
-        if(check_interrupt(t.wdt_vect, (wdtcr & 0x40) ? (wdtcr & 0x80) : 0, wdtcr))
-        {
-            if((wdtcr & 0x08) && !(wdtcr & 0x80)) wdtcr &= ~0x40;
-            return;
-        }
         auto& adcsra = data[t.adcsra];
-        if((adcsra & 0x18) == 0x18)
-            check_interrupt(t.adc_vect, 0x10, adcsra);
+        const bool int0_on = (gimsk & 0x40) && int0;
+        const bool pcint0_on = (gimsk & 0x20) && (gifr & 0x20);
+        const bool ee_rdy_on = (data[t.eecr] & 0x0a) == 0x08;
+        const bool ana_comp_on = (acsr & 0x18) == 0x18;
+        const bool wdt_on = (wdtcr & 0xc0) == 0xc0;
+        const bool adc_on = (adcsra & 0x18) == 0x18;
+        // Nothing requested: the common case, checked every cycle.
+        if(!(int0_on | pcint0_on | ee_rdy_on | ana_comp_on | wdt_on | adc_on | (timer0 != 0)))
+            return;
+
+        uint32_t pending = 0;
+        auto request = [&pending](uint8_t vector, bool on) {
+            if(on) pending |= 1u << vector;
+        };
+        request(t.int0_vect, int0_on);
+        request(t.pcint0_vect, pcint0_on);
+        request(t.tim0_ovf_vect, (timer0 & t.tov0) != 0);
+        request(t.ee_rdy_vect, ee_rdy_on);
+        request(t.ana_comp_vect, ana_comp_on);
+        request(t.tim0_compa_vect, (timer0 & t.ocf0a) != 0);
+        request(t.tim0_compb_vect, (timer0 & t.ocf0b) != 0);
+        request(t.wdt_vect, wdt_on);
+        request(t.adc_vect, adc_on);
+
+        auto serve = [&](uint8_t vector) {
+            if(vector == t.int0_vect) return check_interrupt(vector, int0, gifr);
+            if(vector == t.pcint0_vect) return check_interrupt(vector, 0x20, gifr);
+            if(vector == t.tim0_ovf_vect) return check_interrupt(vector, t.tov0, tifr);
+            if(vector == t.ee_rdy_vect)
+            {
+                uint8_t dummy = 1;
+                return check_interrupt(vector, 1, dummy);
+            }
+            if(vector == t.ana_comp_vect) return check_interrupt(vector, 0x10, acsr);
+            if(vector == t.tim0_compa_vect) return check_interrupt(vector, t.ocf0a, tifr);
+            if(vector == t.tim0_compb_vect) return check_interrupt(vector, t.ocf0b, tifr);
+            if(vector == t.wdt_vect)
+            {
+                // WDIF with WDIE; in Interrupt and System Reset mode the
+                // vector also clears WDIE, so the next time-out resets
+                // (8126 8.5.2, 2586Q 8.5.2).
+                if(!check_interrupt(vector, 0x80, wdtcr)) return false;
+                if((wdtcr & 0x08) && !(wdtcr & 0x80)) wdtcr &= ~0x40;
+                return true;
+            }
+            return check_interrupt(vector, 0x10, adcsra);
+        };
+        for(uint8_t vector = 0; pending != 0; ++vector, pending >>= 1)
+            if((pending & 1) && serve(vector)) return;
         return;
     }
     auto& udint = data[reg::addr::UDINT];
@@ -1310,8 +1339,8 @@ bool atmega32u4_t::advance_peripherals()
             peripheral_queue.pop();
             switch(qi.type)
             {
-            case PQ_ADC: update_tiny13a_adc(); break;
-            case PQ_EEPROM: update_tiny13a_eeprom(); break;
+            case PQ_ADC: update_tiny_adc(); break;
+            case PQ_EEPROM: update_tiny_eeprom(); break;
             case PQ_WATCHDOG: update_watchdog(); break;
             case PQ_SPM:
                 spm_op = SPM_OP_NONE;
@@ -1470,7 +1499,7 @@ ARDENS_FORCEINLINE uint32_t atmega32u4_t::advance_cycle()
     if(!is_tiny() && (~prev_sreg & sreg & reg::bit::SREG::I))
         peripheral_queue.schedule(cycle_count + 1, PQ_INTERRUPT);
 
-    if(is_tiny()) update_tiny13a_timer(cycles);
+    if(is_tiny()) update_tiny_timer(cycles);
 
     if(is_32u4()) update_sound();
 
@@ -1481,7 +1510,7 @@ void atmega32u4_t::update_all()
 {
     if(is_tiny())
     {
-        update_tiny13a_timer(0);
+        update_tiny_timer(0);
         return;
     }
     update_sync_timers();

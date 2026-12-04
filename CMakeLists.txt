@@ -332,6 +332,7 @@ set(ARDENS_SOURCES
     src/absim_sound.hpp
     src/absim_led.cpp
     src/absim_usb.hpp
+    src/absim_tiny85.hpp
 
     deps/yyjson/yyjson.h
     deps/yyjson/yyjson.c

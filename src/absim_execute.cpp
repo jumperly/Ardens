@@ -1091,11 +1091,12 @@ ARDENS_FORCEINLINE static void write_io_bit(atmega32u4_t& cpu, avr_instr_t i, bo
     }
     if(cpu.is_tiny())
     {
-        // The ATtiny13A's bit-accessible I/O (0x00-0x1F) has its own map:
-        // the ATmega flag/PIN addresses below are its ADCSRB, ADCSRA, PCMSK,
-        // PINB, DDRB, PORTB and EECR. SBI/CBI change only the specified bit
-        // (8126 5.4); on PINB that bit toggles PORTB. ADCSRA and ACSR keep
-        // the read-modify-write their flag notes describe (ADIF, ACI).
+        // The tiny chips' bit-accessible I/O (0x00-0x1F) has its own map, so
+        // the ATmega flag/PIN list below does not apply (on the ATtiny13A
+        // those addresses are ADCSRB, ADCSRA, PCMSK, PINB, DDRB, PORTB and
+        // EECR). SBI/CBI change only the specified bit (8126 and 2586Q 5.4);
+        // on PINB that bit toggles PORTB. ADCSRA and ACSR keep the
+        // read-modify-write their flag notes describe (ADIF, ACI).
         if(data_addr == cpu.tiny().pinb)
         {
             cpu.st_ior<merged>(i.dst, set ? i.src : 0);
@@ -1359,7 +1360,7 @@ uint32_t instr_sleep(atmega32u4_t& cpu, avr_instr_t i)
                 // Idle and ADC Noise Reduction start a conversion of an
                 // enabled ADC on entry (8126 7.1.1, 7.1.2).
                 cpu.data[t.adcsra] |= 0x40;
-                cpu.start_tiny13a_adc();
+                cpu.start_tiny_adc();
                 if(!cpu.tiny_adc_busy) cpu.data[t.adcsra] &= ~0x40;
             }
         }

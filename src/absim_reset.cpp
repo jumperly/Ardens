@@ -304,6 +304,7 @@ void atmega32u4_t::soft_reset(bool power_on)
 
         data[t.mcusr] = cause;
         data[reg::addr::SPL] = uint8_t(data_size() - 1); // RAMEND
+        if(t.sph_mask) data[reg::addr::SPH] = uint8_t((data_size() - 1) >> 8);
         data[t.clkpr] = CKDIV8() ? 3 : 0;
         data[t.osccal] = t.osccal_reset;
         data[t.spmcsr] = 0;

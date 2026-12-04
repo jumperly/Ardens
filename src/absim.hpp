@@ -73,6 +73,7 @@ struct int_vector_info_t
 };
 extern std::array<int_vector_info_t, 43> const INT_VECTOR_INFO;
 extern std::array<int_vector_info_t, 10> const TINY13A_INT_VECTOR_INFO;
+extern std::array<int_vector_info_t, 15> const TINY85_INT_VECTOR_INFO;
 
 struct twi_wire_state_t
 {
@@ -389,17 +390,22 @@ enum class avr_device_t : uint32_t {
     atmega328p = 1,
     atmega2560 = 2,
     attiny13a = 3,
+    attiny85 = 4,
 };
 
 // Register layout of the blocks the tiny AVR profiles share: port B, INT0
 // and pin change interrupts, Timer0, EEPROM, watchdog, sleep, the clock
 // prescaler and the ADC. Shared tiny code reads every address, flag bit and
 // vector that differs between the chips from this table (tiny()). Addresses
-// are data-space addresses (I/O address + 0x20). A register the chip does
-// not have is NONE: data address 0 is r0, never an I/O register, and the tiny
-// I/O dispatch only looks at 0x20-0x5f.
+// are data-space addresses (I/O address + 0x20).
 struct tiny_regs_t
 {
+    // A register the chip does not have. NONE is 0, the data address of r0,
+    // so a NONE field may only be compared where the pointer is already
+    // known to be an I/O address: the tiny chain in st(), which runs for
+    // 0x20-0x5f only. The tiny checks in ld() see every data address, and
+    // data[field] would hit r0: everywhere else test the field for NONE
+    // first.
     static constexpr uint16_t NONE = 0;
 
     // Port B and pin interrupts.
@@ -424,13 +430,24 @@ struct tiny_regs_t
     uint8_t mux_mask;
     // Implemented bits of registers whose layout differs; the rest read zero.
     uint8_t admux_mask, didr0_mask, prr_mask, gtccr_mask, osccal_mask,
-        mcucr_mask, timsk_mask;
+        mcucr_mask, timsk_mask, spmcsr_mask;
+    // SP bits in SPH; 0 when the chip has no SPH and SP is SPL alone.
+    uint8_t sph_mask;
+    // DDRB and PORTB bits a write reaches (and PINB bits that toggle PORTB)
+    // while PB5 is the RESET input.
+    uint8_t reset_portb_mask;
+    // Whether PINB5 follows the RESET pad while PB5 is the RESET input;
+    // otherwise the digital input is off and PINB5 reads zero.
+    bool reset_pin_in_pinb;
     // OSCCAL after reset (factory calibration byte).
     uint8_t osccal_reset;
     // Interrupt vector numbers (word addresses).
     uint8_t int0_vect, pcint0_vect, tim0_ovf_vect, ee_rdy_vect, ana_comp_vect,
         tim0_compa_vect, tim0_compb_vect, wdt_vect, adc_vect;
 
+    // Flash and data space (registers, I/O and SRAM) sizes in bytes.
+    uint16_t program_size, data_size;
+    uint8_t signature[3];
     // EEPROM address bits, EEARH:EEARL.
     uint16_t eeprom_mask;
     // Undivided system clock source.
@@ -460,14 +477,70 @@ constexpr tiny_regs_t tiny13a_regs()
     r.mux_mask = 0x03;
     r.admux_mask = 0x63; r.didr0_mask = 0x0f; r.prr_mask = 0x03;
     r.gtccr_mask = 0x80; r.osccal_mask = 0x7f; r.mcucr_mask = 0x7b;
-    r.timsk_mask = 0x0e;
+    r.timsk_mask = 0x0e; r.spmcsr_mask = 0x1f;
+    r.sph_mask = 0; // No SPH.
+    r.reset_portb_mask = 0x1f;
+    r.reset_pin_in_pinb = true;
     r.osccal_reset = 0x6d; // Nominal 9.6 MHz calibration; per-die trim is unavailable.
     r.int0_vect = 1; r.pcint0_vect = 2; r.tim0_ovf_vect = 3; r.ee_rdy_vect = 4;
     r.ana_comp_vect = 5; r.tim0_compa_vect = 6; r.tim0_compb_vect = 7;
     r.wdt_vect = 8; r.adc_vect = 9;
 
+    r.program_size = 0x400; r.data_size = 0xa0;
+    r.signature[0] = 0x1e; r.signature[1] = 0x90; r.signature[2] = 0x07;
     r.eeprom_mask = 0x3f; // 64 bytes
     r.oscillator_hz = 9600000;
+    return r;
+}
+
+// ATtiny85, 2586Q: register summary (23, p. 200) with the register
+// descriptions it points to, interrupt vectors (Table 9-1, p. 48), memories
+// (5.1-5.3, p. 15-16), signature (Table 20-7, p. 150) and the factory 8 MHz
+// RC oscillator (Table 6-1, p. 25).
+constexpr tiny_regs_t tiny85_regs()
+{
+    tiny_regs_t r{};
+    r.pinb = 0x36; r.ddrb = 0x37; r.portb = 0x38;
+    r.pcmsk = 0x35; r.didr0 = 0x34;
+    r.gimsk = 0x5b; r.gifr = 0x5a; r.mcucr = 0x55; r.mcusr = 0x54;
+    r.tccr0a = 0x4a; r.tccr0b = 0x53; r.tcnt0 = 0x52;
+    r.ocr0a = 0x49; r.ocr0b = 0x48;
+    r.timsk = 0x59; r.tifr = 0x58; r.gtccr = 0x4c;
+    r.eecr = 0x3c; r.eedr = 0x3d; r.eearl = 0x3e; r.eearh = 0x3f;
+    r.wdtcr = 0x41; r.clkpr = 0x46; r.prr = 0x40; r.bodcr = tiny_regs_t::NONE;
+    r.osccal = 0x51; r.spmcsr = 0x57;
+    r.admux = 0x27; r.adcsra = 0x26; r.adcsrb = 0x23;
+    r.adcl = 0x24; r.adch = 0x25; r.acsr = 0x28;
+
+    // TIFR and TIMSK are shared with Timer1 (11.9.7-11.9.8, p. 81).
+    r.ocf0a = 0x10; r.ocf0b = 0x08; r.tov0 = 0x02;
+    r.prtim0 = 0x04; r.pradc = 0x01; // 7.5.2, p. 38
+    r.int0_bit = 0x04; // PB2 (Table 10-3, p. 60)
+    r.mux_mask = 0x0f; // MUX3:0 (17.13.1, p. 134)
+    r.admux_mask = 0xff; r.didr0_mask = 0x3f; r.prr_mask = 0x0f;
+    // GTCCR (12.3.2, p. 90-91): TSM, PWM1B and COM1B1:0 are stored; FOC1B,
+    // FOC1A and PSR1 read zero. PSR0 is handled as on the ATtiny13A.
+    r.gtccr_mask = 0xf0;
+    r.osccal_mask = 0xff;
+    r.mcucr_mask = 0xff; // BODS and BODSE are stored (7.5.1, p. 37).
+    r.timsk_mask = 0x7e;
+    r.spmcsr_mask = 0x3f; // RSIG, CTPB, RFLB, PGWRT, PGERS, SPMEN (19.9.1, p. 145)
+    r.sph_mask = 0x03; // SP9:8 (23, p. 200)
+    // DDB5 and PORTB5 stay R/W register bits (10.4.2-10.4.3, p. 64), but the
+    // RESET input has its output driver and digital input off (10.3.1, p. 60).
+    r.reset_portb_mask = 0x3f;
+    r.reset_pin_in_pinb = false;
+    // "Device Specific Calibration Value" (6.5.1, p. 31): the 25 C curve of
+    // Figure 22-42 (p. 194) crosses 8.0 MHz near 0x67 in the CAL7 = 0 range.
+    r.osccal_reset = 0x67;
+    r.int0_vect = 1; r.pcint0_vect = 2; r.tim0_ovf_vect = 5; r.ee_rdy_vect = 6;
+    r.ana_comp_vect = 7; r.adc_vect = 8; r.tim0_compa_vect = 10;
+    r.tim0_compb_vect = 11; r.wdt_vect = 12;
+
+    r.program_size = 0x2000; r.data_size = 0x260;
+    r.signature[0] = 0x1e; r.signature[1] = 0x93; r.signature[2] = 0x0b;
+    r.eeprom_mask = 0x1ff; // 512 bytes
+    r.oscillator_hz = 8000000;
     return r;
 }
 
@@ -491,17 +564,20 @@ struct atmega32u4_t
     std::array<uint8_t, MAX_DATA_SIZE_BYTES> data;
     avr_device_t device = avr_device_t::atmega32u4;
     bool is_328p() const { return device == avr_device_t::atmega328p; }
-    // The tiny profile models GPIO, Timer0, ADC, EEPROM and core interrupts.
-    // UART/SPI/TWI/USB, watchdog, comparator, external ADC/Timer0 clocks and
-    // fuse-enabled flash self-programming are intentionally unsupported.
+    // The tiny profiles model GPIO, Timer0, ADC, EEPROM, the watchdog and
+    // core interrupts. UART/SPI/TWI/USB, comparator, external ADC/Timer0
+    // clocks and fuse-enabled flash self-programming are intentionally
+    // unsupported.
     bool is_tiny13a() const { return device == avr_device_t::attiny13a; }
+    bool is_tiny85() const { return device == avr_device_t::attiny85; }
     // Any tiny profile: the shared tiny code paths, which read the chip's
     // register layout from tiny().
-    bool is_tiny() const { return is_tiny13a(); }
+    bool is_tiny() const { return is_tiny13a() || is_tiny85(); }
     const tiny_regs_t& tiny() const
     {
         static constexpr tiny_regs_t regs13a = tiny13a_regs();
-        return regs13a;
+        static constexpr tiny_regs_t regs85 = tiny85_regs();
+        return is_tiny85() ? regs85 : regs13a;
     }
     bool is_2560() const {
 #ifdef ARDENS_JUMPERLY
@@ -511,8 +587,8 @@ struct atmega32u4_t
 #endif
     }
     bool is_32u4() const { return device == avr_device_t::atmega32u4; }
-    size_t program_size() const { return is_tiny13a() ? 0x400 : is_2560() ? 0x40000 : PROG_SIZE_BYTES; }
-    size_t data_size() const { return is_tiny13a() ? 0xa0 : is_2560() ? 0x2200 : is_328p() ? 0x900 : DATA_SIZE_BYTES; }
+    size_t program_size() const { return is_tiny() ? tiny().program_size : is_2560() ? 0x40000 : PROG_SIZE_BYTES; }
+    size_t data_size() const { return is_tiny() ? tiny().data_size : is_2560() ? 0x2200 : is_328p() ? 0x900 : DATA_SIZE_BYTES; }
     size_t eeprom_size() const { return is_tiny() ? size_t(tiny().eeprom_mask) + 1 : is_2560() ? 4096 : 1024; }
     size_t sram_start() const { return is_tiny() ? 0x60 : is_2560() ? 0x200 : 0x100; }
     uint32_t pc_mask() const { return uint32_t(program_size() / 2 - 1); }
@@ -567,6 +643,24 @@ struct atmega32u4_t
                 return true;
             default:
                 return false;
+            }
+        }
+        if(is_tiny85())
+        {
+            // 2586Q register summary (23, p. 200): every I/O address is a
+            // register except I/O 0x00-0x02, 0x09-0x0c, 0x19-0x1b, 0x36 and
+            // 0x3c.
+            if(ptr < 0x20 || ptr >= 0x60) return true;
+            switch(ptr)
+            {
+            case 0x20: case 0x21: case 0x22:
+            case 0x29: case 0x2a: case 0x2b: case 0x2c:
+            case 0x39: case 0x3a: case 0x3b:
+            case 0x56:
+            case 0x5c:
+                return false;
+            default:
+                return true;
             }
         }
         if(is_2560())
@@ -760,7 +854,7 @@ struct atmega32u4_t
                 }
                 data[ptr] = value;
                 if((value & 0x80) && (x & 0x40) && !(old & 0x40))
-                    start_tiny13a_adc();
+                    start_tiny_adc();
                 return;
             }
             if(ptr == t.admux) x &= t.admux_mask;
@@ -774,13 +868,14 @@ struct atmega32u4_t
             else if(ptr == t.pcmsk) x &= 0x3f;
             else if(ptr == t.pinb) // PINB toggles PORTB.
             {
-                data[t.portb] ^= x & (RSTDISBL() ? 0x3f : 0x1f);
+                data[t.portb] ^= x & (RSTDISBL() ? 0x3f : t.reset_portb_mask);
                 return;
             }
-            else if(ptr == t.ddrb || ptr == t.portb) x &= RSTDISBL() ? 0x3f : 0x1f;
+            else if(ptr == t.ddrb || ptr == t.portb) x &= RSTDISBL() ? 0x3f : t.reset_portb_mask;
+            else if(ptr == reg::addr::SPH) x &= t.sph_mask;
             else if(ptr == t.eecr)
             {
-                st_handle_tiny13a_eecr(*this, ptr, x);
+                st_handle_tiny_eecr(*this, ptr, x);
                 return;
             }
             else if(ptr == t.eearl) x &= uint8_t(t.eeprom_mask);
@@ -914,18 +1009,17 @@ struct atmega32u4_t
     static uint8_t ld_handle_clkpr(atmega32u4_t&, uint16_t);
     static uint8_t ld_handle_wdtcsr(atmega32u4_t&, uint16_t);
 
-    ARDENS_FORCEINLINE uint16_t sp()
+    // SP bits in SPH: all of them, or the tiny chip's (none on a chip
+    // without SPH).
+    ARDENS_FORCEINLINE uint8_t sph_mask() const
     {
-        if(is_tiny13a()) return data[0x5d];
-        return (uint16_t)data[reg::addr::SPL] |
-            ((uint16_t)data[reg::addr::SPH] << 8);
+        return is_tiny() ? tiny().sph_mask : 0xff;
     }
 
     ARDENS_FORCEINLINE uint16_t sp() const
     {
-        if(is_tiny13a()) return data[0x5d];
         return (uint16_t)data[reg::addr::SPL] |
-            ((uint16_t)data[reg::addr::SPH] << 8);
+            ((uint16_t)(data[reg::addr::SPH] & sph_mask()) << 8);
     }
 
     uint32_t min_stack; // lowest value for SP
@@ -998,7 +1092,7 @@ struct atmega32u4_t
         st(tsp, x);
         --tsp;
         data[reg::addr::SPL] = uint8_t(tsp >> 0);
-        if(!is_tiny13a()) data[reg::addr::SPH] = uint8_t(tsp >> 8);
+        if(uint8_t mask = sph_mask()) data[reg::addr::SPH] = uint8_t(tsp >> 8) & mask;
         pushed_at_least_once = true;
         check_stack_overflow(tsp);
     }
@@ -1009,7 +1103,7 @@ struct atmega32u4_t
         ++tsp;
         uint8_t x = ld(tsp);
         data[reg::addr::SPL] = uint8_t(tsp >> 0);
-        if(!is_tiny13a()) data[reg::addr::SPH] = uint8_t(tsp >> 8);
+        if(uint8_t mask = sph_mask()) data[reg::addr::SPH] = uint8_t(tsp >> 8) & mask;
         return x;
     }
 
@@ -1142,7 +1236,7 @@ struct atmega32u4_t
     timer8_t timer2{};
     uint32_t timer2_prescaler_cycle = 0;
     uint32_t tiny_timer_prescaler_cycle = 0;
-    void update_tiny13a_timer(uint32_t cycles);
+    void update_tiny_timer(uint32_t cycles);
     // Called by the board adapter with the synchronizer's actual sample cycle,
     // not the later instruction boundary at which the host observes it.
     void timer_external_clock_edge(unsigned timer_number, bool rising,
@@ -1431,10 +1525,10 @@ struct atmega32u4_t
     bool adc_busy;
     bool adc_nondeterminism;
 
-    // ATtiny13A's ADC and EEPROM use different register addresses and timing
-    // from the larger AVR profiles, so their small state machines are kept
-    // separate from the shared peripheral models.
-    // ATtiny13A pad levels before the PINB synchronizer (8126 10.2.4).
+    // The tiny chips' ADC and EEPROM use different register addresses and
+    // timing from the larger AVR profiles, so their small state machines are
+    // kept separate from the shared peripheral models.
+    // Tiny pad levels before the PINB synchronizer (8126 and 2586Q 10.2.4).
     uint8_t tiny_pad_levels = 0;
     bool tiny_adc_busy = false;
     bool tiny_adc_sampled = false;
@@ -1448,16 +1542,16 @@ struct atmega32u4_t
     bool tiny_adc_pending_left_adjust = false;
     uint64_t tiny_adc_sample_cycle = 0;
     uint64_t tiny_adc_end_cycle = 0;
-    void start_tiny13a_adc();
-    void update_tiny13a_adc();
-    static void st_handle_tiny13a_eecr(atmega32u4_t&, uint16_t, uint8_t);
+    void start_tiny_adc();
+    void update_tiny_adc();
+    static void st_handle_tiny_eecr(atmega32u4_t&, uint16_t, uint8_t);
     uint64_t tiny_eeprom_master_enable_until = 0;
     uint64_t tiny_eeprom_done_cycle = 0;
     uint8_t tiny_eeprom_pending_addr = 0;
     uint8_t tiny_eeprom_pending_data = 0xff;
     uint8_t tiny_eeprom_pending_mode = 0;
     bool tiny_eeprom_write_pending = false;
-    void update_tiny13a_eeprom();
+    void update_tiny_eeprom();
 
     // ATmega328P ADC: separate sample-and-hold and conversion-complete events.
     bool adc328p_first = true;
@@ -1701,31 +1795,40 @@ struct atmega32u4_t
     uint8_t fuse_hi;
     uint8_t fuse_ext;
 
-    inline bool HWBE   () const { return !is_tiny13a() && (fuse_ext & (1 << 3)) == 0; }
+    // ATtiny85 fuses (2586Q Tables 20-3 to 20-5, p. 148-149) keep the
+    // ATmega positions for SPIEN, WDTON, EESAVE, CKDIV8, CKOUT, SUT and
+    // CKSEL; RSTDISBL is high fuse bit 7 and SELFPRGEN extended fuse bit 0.
+    // Neither tiny has a boot section, JTAG, OCD or HWB.
+    inline bool HWBE   () const { return !is_tiny() && (fuse_ext & (1 << 3)) == 0; }
 
-    inline bool OCDEN  () const { return !is_tiny13a() && (fuse_hi & (1 << 7)) == 0; }
-    inline bool JTAGEN () const { return !is_tiny13a() && (fuse_hi & (1 << 6)) == 0; }
+    inline bool OCDEN  () const { return !is_tiny() && (fuse_hi & (1 << 7)) == 0; }
+    inline bool JTAGEN () const { return !is_tiny() && (fuse_hi & (1 << 6)) == 0; }
     inline bool SPIEN  () const { return is_tiny13a() ? (fuse_lo & (1 << 7)) == 0 : (fuse_hi & (1 << 5)) == 0; }
     inline bool WDTON  () const { return is_tiny13a() ? (fuse_lo & (1 << 5)) == 0 : (fuse_hi & (1 << 4)) == 0; }
     inline bool EESAVE () const { return is_tiny13a() ? (fuse_lo & (1 << 6)) == 0 : (fuse_hi & (1 << 3)) == 0; }
-    inline bool BOOTRST() const { return !is_tiny13a() && (fuse_hi & (1 << 0)) == 0; }
-    inline bool RSTDISBL() const { return is_tiny13a() && (fuse_hi & 1) == 0; }
-    inline bool SELFPRGEN() const { return is_tiny13a() ? (fuse_hi & (1 << 4)) == 0 : true; }
+    inline bool BOOTRST() const { return !is_tiny() && (fuse_hi & (1 << 0)) == 0; }
+    inline bool RSTDISBL() const
+    {
+        return is_tiny13a() ? (fuse_hi & 1) == 0 : is_tiny85() && (fuse_hi & (1 << 7)) == 0;
+    }
+    inline bool SELFPRGEN() const
+    {
+        return is_tiny13a() ? (fuse_hi & (1 << 4)) == 0 : is_tiny85() ? (fuse_ext & 1) == 0 : true;
+    }
 
     inline bool CKDIV8 () const { return is_tiny13a() ? (fuse_lo & (1 << 4)) == 0 : (fuse_lo & (1 << 7)) == 0; }
     inline bool CKOUT  () const { return !is_tiny13a() && (fuse_lo & (1 << 6)) == 0; }
 
-    inline uint8_t BOOTSZ() const { return is_tiny13a() ? 0 : (fuse_hi >> 1) & 0x3; }
+    inline uint8_t BOOTSZ() const { return is_tiny() ? 0 : (fuse_hi >> 1) & 0x3; }
     inline uint8_t SUT   () const { return is_tiny13a() ? (fuse_lo >> 2) & 0x3 : (fuse_lo >> 4) & 0x3; }
     inline uint8_t CLKSEL() const { return is_tiny13a() ? fuse_lo & 0x3 : fuse_lo & 0xf; }
     inline uint8_t signature_byte(uint8_t index) const
     {
-        static constexpr uint8_t tiny_signature[] = { 0x1e, 0x90, 0x07 };
         static constexpr uint8_t mega32u4_signature[] = { 0x1e, 0x95, 0x87 };
         static constexpr uint8_t mega328p_signature[] = { 0x1e, 0x95, 0x0f };
         static constexpr uint8_t mega2560_signature[] = { 0x1e, 0x98, 0x01 };
         if(index >= 3) return 0;
-        if(is_tiny13a()) return tiny_signature[index];
+        if(is_tiny()) return tiny().signature[index];
         if(is_2560()) return mega2560_signature[index];
         if(is_328p()) return mega328p_signature[index];
         return mega32u4_signature[index];

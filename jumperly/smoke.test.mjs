@@ -758,3 +758,521 @@ test('ATtiny13A watchdog resets after 2K cycles of the 128 kHz oscillator', asyn
     assert.equal(e.avr_data_read(a, 0x54) & 0x08, 0x08);
   });
 });
+
+// ATtiny85 I/O space addresses, 2586Q register summary (section 23, p. 200). The data space
+// address is the I/O address + 0x20.
+const T85 = {
+  ADCSRB: 0x03, ADCL: 0x04, ADCH: 0x05, ADCSRA: 0x06, ADMUX: 0x07, ACSR: 0x08,
+  USICR: 0x0d, USISR: 0x0e, USIDR: 0x0f, USIBR: 0x10, GPIOR0: 0x11, GPIOR1: 0x12, GPIOR2: 0x13,
+  DIDR0: 0x14, PCMSK: 0x15, PINB: 0x16, DDRB: 0x17, PORTB: 0x18,
+  EECR: 0x1c, EEDR: 0x1d, EEARL: 0x1e, EEARH: 0x1f, PRR: 0x20, WDTCR: 0x21, DWDR: 0x22,
+  DTPS1: 0x23, DT1B: 0x24, DT1A: 0x25, CLKPR: 0x26, PLLCSR: 0x27, OCR0B: 0x28, OCR0A: 0x29,
+  TCCR0A: 0x2a, OCR1B: 0x2b, GTCCR: 0x2c, OCR1C: 0x2d, OCR1A: 0x2e, TCNT1: 0x2f, TCCR1: 0x30,
+  OSCCAL: 0x31, TCNT0: 0x32, TCCR0B: 0x33, MCUSR: 0x34, MCUCR: 0x35, SPMCSR: 0x37, TIFR: 0x38,
+  TIMSK: 0x39, GIFR: 0x3a, GIMSK: 0x3b, SPL: 0x3d, SPH: 0x3e, SREG: 0x3f,
+};
+// Reserved I/O addresses of the same summary.
+const T85_RESERVED = [0x00, 0x01, 0x02, 0x09, 0x0a, 0x0b, 0x0c, 0x19, 0x1a, 0x1b, 0x36, 0x3c];
+const rjmp = (k) => 0xc000 | (k & 0x0fff);
+const rcall = (k) => 0xd000 | (k & 0x0fff);
+const sbis = (io, b) => 0x9b00 | (io << 3) | b;
+const inc = (d) => 0x9403 | (d << 4);
+const lpm = (d) => 0x9004 | (d << 4); // LPM Rd, Z
+const SEI = 0x9478;
+const RET = 0x9508;
+const RETI = 0x9518;
+const SPM = 0x95e8;
+// Program words by word address: place([address, [words]], ...); gaps hold 0xffff, which
+// is not an instruction, so a jump into a gap halts the core.
+const place = (...segments) => {
+  const words = [];
+  for (const [address, code] of segments) code.forEach((word, i) => { words[address + i] = word; });
+  return Array.from(words, (word) => word ?? 0xffff);
+};
+
+async function withTiny85(words, body) {
+  const { instance } = await WebAssembly.instantiate(wasm, {
+    env: { emscripten_notify_memory_growth() {} },
+    wasi_snapshot_preview1: { random_get: () => 0 },
+  });
+  const e = instance.exports;
+  e._initialize();
+  const a = e.avr_new_device(4);
+  assert.ok(a, 'avr_new_device(4)');
+  const flash = new Uint8Array(8192).fill(255);
+  words.forEach((word, index) => {
+    flash[index * 2] = word & 0xff;
+    flash[index * 2 + 1] = word >> 8;
+  });
+  const p = e.malloc(flash.length);
+  try {
+    new Uint8Array(e.memory.buffer, p, flash.length).set(flash);
+    assert.equal(e.avr_load(a, p, flash.length), 1);
+    await body(e, a);
+  } finally {
+    e.free(p);
+    e.avr_delete(a);
+  }
+}
+
+test('ATtiny85 profile: sizes, signature, factory clock', async () => {
+  const { instance } = await WebAssembly.instantiate(wasm, {
+    env: { emscripten_notify_memory_growth() {} },
+    wasi_snapshot_preview1: { random_get: () => 0 },
+  });
+  const e = instance.exports;
+  e._initialize();
+  assert.equal(e.avr_new_device(5), 0);
+  const a = e.avr_new_device(4);
+  assert.ok(a, 'avr_new_device(4)');
+  const flash = new Uint8Array(8192).fill(255);
+  // SBI DDRB,0; SBI PORTB,0; CBI PORTB,0; RJMP -1.
+  flash.set([0xb8, 0x9a, 0xc0, 0x9a, 0xc0, 0x98, 0xff, 0xcf]);
+  const p = e.malloc(flash.length);
+  try {
+    // 2586Q 5.1-5.3 (p. 15-16): 8 KB of flash, SRAM up to 0x025F, 512 bytes of EEPROM.
+    assert.equal(e.avr_program_size(a), 8192);
+    assert.equal(e.avr_data_size(a), 0x260);
+    assert.equal(e.avr_eeprom_size(a), 512);
+    // Table 20-7 (p. 150): signature 1E 93 0B. Tables 20-4 and 20-5 (p. 148-149): factory high
+    // fuse 0xDF and low fuse 0x62.
+    assert.deepEqual([0, 1, 2].map((i) => e.avr_signature_byte(a, i)), [0x1e, 0x93, 0x0b]);
+    assert.equal(e.avr_fuse_low(a), 0x62);
+    assert.equal(e.avr_fuse_high(a), 0xdf);
+    // CKDIV8 is programmed, so CLKPS = 0011 after reset (6.5.2, p. 32): the 8 MHz RC oscillator
+    // (Table 6-1, p. 25) divided by 8.
+    assert.equal(e.avr_clock_divider(a), 8);
+    assert.equal(e.avr_clock_hz(a), 1000000);
+    new Uint8Array(e.memory.buffer, p, flash.length).set(flash);
+    assert.equal(e.avr_load(a, p, flash.length - 1), 0);
+    assert.equal(e.avr_load(a, p, flash.length), 1);
+    // avr_run counts cycles of the 8 MHz source: SBI and CBI take two CPU clocks (24, p. 202),
+    // 16 source cycles at the divider 8.
+    for (const state of [1, 2, 1]) {
+      assert.equal(e.avr_run(a, 16), 16);
+      assert.equal(e.avr_gpio_state(a, 0), state);
+    }
+    assert.equal(e.avr_cycles(a), 48);
+    assert.equal(e.avr_instructions(a), 3);
+  } finally {
+    e.free(p);
+    if (a) e.avr_delete(a);
+  }
+});
+
+test('ATtiny85 stack uses SPH', async () => {
+  // 2586Q 4.6 (p. 11) and the register summary (p. 200): SP9:0 in SPH:SPL, RAMEND 0x025F after
+  // reset. RCALL at word 0x0800, beyond a 9-bit PC, stores the return address 0x0801 in the two
+  // bytes below RAMEND (SP drops by two, 4.6) and RET restores SP. The high byte sits at the lower
+  // address, as in the ATtiny13A interrupt test above.
+  const words = place(
+    [0x000, [rjmp(0x7ff)]],
+    [0x800, [rcall(2), sbi(T85.DDRB, 0), LOOP, inp(17, T85.SPL), inp(18, T85.SPH), RET]],
+  );
+  await withTiny85(words, (e, a) => {
+    assert.equal(e.avr_data_read(a, T85.SPL + 0x20), 0x5f);
+    assert.equal(e.avr_data_read(a, T85.SPH + 0x20), 0x02);
+    settle(e, a);
+    assert.equal(e.avr_gpio_state(a, 0), 1); // RET came back to word 0x0801.
+    assert.equal(e.avr_data_read(a, 17), 0x5d);
+    assert.equal(e.avr_data_read(a, 18), 0x02);
+    assert.equal(e.avr_data_read(a, 0x25e), 0x08);
+    assert.equal(e.avr_data_read(a, 0x25f), 0x01);
+    assert.equal(e.avr_data_read(a, T85.SPL + 0x20), 0x5f);
+    assert.equal(e.avr_data_read(a, T85.SPH + 0x20), 0x02);
+  });
+});
+
+test('ATtiny85 rejects JMP, CALL, MUL and the other instructions AVR25 lacks', async () => {
+  // 2586Q 24 (p. 202-203): the summary has no JMP, CALL or multiply instructions. ELPM, EIJMP and
+  // EICALL exist only on devices with more than 128 KB of flash.
+  const unsupported = [
+    [0x9c01], // MUL r0,r1
+    [0x0201], // MULS r16,r17
+    [0x0301], // MULSU r16,r17
+    [0x0309], // FMUL r16,r17
+    [0x0381], // FMULS r16,r17
+    [0x0389], // FMULSU r16,r17
+    [0x940c, 0x0000], // JMP 0
+    [0x940e, 0x0000], // CALL 0
+    [0x95d8], // ELPM
+    [0x9419], // EIJMP
+    [0x9519], // EICALL
+  ];
+  for (const words of unsupported) {
+    await withTiny85(words, (e, a) => {
+      assert.equal(e.avr_run(a, 8), 8);
+      assert.equal(e.avr_halted(a), 1, `0x${words[0].toString(16)}`);
+    });
+  }
+});
+
+test('ATtiny85 I/O map: register summary addresses, reserved ones read zero and ignore writes', async () => {
+  // 2586Q 23 (p. 200): 52 registers; I/O 0x00-0x02, 0x09-0x0C, 0x19-0x1B, 0x36 and 0x3C are
+  // reserved. Bits marked "-" read zero; the masks below come from each register description.
+  const stores = [
+    [T85.GPIOR0, 0xa5, 0xa5], // general purpose registers (p. 200)
+    [T85.GPIOR1, 0x5a, 0x5a],
+    [T85.GPIOR2, 0xff, 0xff],
+    [T85.PRR, 0xff, 0x0f], // 7.5.2 (p. 38): bits 7:4 reserved
+    [T85.MCUCR, 0x84, 0x84], // 7.5.1 (p. 37): BODS and BODSE are kept
+    [T85.OSCCAL, 0xa5, 0xa5], // 6.5.1 (p. 31): CAL7:0
+    [T85.TIMSK, 0xff, 0x7e], // 11.9.7 (p. 81), 12.3.7 (p. 92): bits 7 and 0 reserved
+    [T85.GTCCR, 0x7e, 0x70], // 12.3.2 (p. 90-91): FOC1B, FOC1A and PSR1 read zero
+    [T85.DIDR0, 0xff, 0x3f], // 16.2.3 (p. 121): bits 7:6 reserved
+    [T85.ADMUX, 0xff, 0xff], // 17.13.1 (p. 134): all bits
+    [T85.PCMSK, 0xff, 0x3f], // 9.3.4 (p. 52): bits 7:6 reserved
+    [T85.GIMSK, 0xff, 0x60], // 9.3.2 (p. 51): bits 7, 4:0 reserved
+    [T85.OCR1A, 0x3c, 0x3c], // 12.3.4 (p. 91): all bits
+    [T85.SPH, 0xff, 0x03], // p. 200: SPH holds SP9:8, bits 7:2 reserved
+  ];
+  await withTiny85([
+    ...T85_RESERVED.map((_, i) => ldi(16 + i, 0x55)),
+    ldi(31, 0xff),
+    ...T85_RESERVED.map((io) => out(io, 31)),
+    ...T85_RESERVED.map((io, i) => inp(16 + i, io)),
+    ...stores.flatMap(([io, value], i) => [ldi(31, value), out(io, 31), inp(1 + i, io)]),
+    LOOP,
+  ], (e, a) => {
+    for (const [name, io] of Object.entries(T85))
+      assert.equal(e.avr_data_address_valid(a, io + 0x20), 1, name);
+    assert.equal(Object.keys(T85).length, 52);
+    for (const io of T85_RESERVED)
+      assert.equal(e.avr_data_address_valid(a, io + 0x20), 0, `I/O 0x${io.toString(16)}`);
+    for (const address of [0x00, 0x1f, 0x60, 0x25f])
+      assert.equal(e.avr_data_address_valid(a, address), 1);
+    assert.equal(e.avr_data_address_valid(a, 0x260), 0);
+    settle(e, a);
+    T85_RESERVED.forEach((io, i) => {
+      assert.equal(e.avr_data_read(a, 16 + i), 0, `IN from I/O 0x${io.toString(16)}`);
+      assert.equal(e.avr_data_read(a, io + 0x20), 0, `I/O 0x${io.toString(16)}`);
+    });
+    stores.forEach(([io, value, expected], i) =>
+      assert.equal(e.avr_data_read(a, 1 + i), expected, `I/O 0x${io.toString(16)} <- 0x${value.toString(16)}`));
+  });
+});
+
+test('ATtiny85 CLKPR: the timed sequence selects the prescaler', async () => {
+  // 2586Q 6.5.2 (p. 32-33): CLKPCE with the other bits zero, then CLKPS within four cycles.
+  // CLKPS = 0000 divides the 8 MHz RC oscillator by 1 (Table 6-15).
+  await withTiny85([
+    ldi(16, 0x80), ldi(17, 0), out(T85.CLKPR, 16), out(T85.CLKPR, 17), inp(18, T85.CLKPR),
+    sbi(T85.DDRB, 0), sbi(T85.PORTB, 0), LOOP,
+  ], (e, a) => {
+    assert.equal(e.avr_clock_divider(a), 8);
+    e.avr_run(a, 1000); // Stops when PB0 becomes an output.
+    assert.equal(e.avr_gpio_state(a, 0), 1);
+    assert.equal(e.avr_clock_divider(a), 1);
+    assert.equal(e.avr_clock_hz(a), 8000000);
+    assert.equal(e.avr_data_read(a, 18), 0);
+    // SBI: two CPU clocks (24, p. 202), now two source cycles.
+    assert.equal(e.avr_run(a, 1000), 2);
+    assert.equal(e.avr_gpio_state(a, 0), 2);
+  });
+  // A write without CLKPCE, and one after the four-cycle window, leave the factory divider.
+  await withTiny85([
+    ldi(17, 0), out(T85.CLKPR, 17), ldi(16, 0x80), out(T85.CLKPR, 16),
+    NOP, NOP, NOP, NOP, NOP, NOP, out(T85.CLKPR, 17), sbi(T85.DDRB, 0), LOOP,
+  ], (e, a) => {
+    settle(e, a);
+    assert.equal(e.avr_gpio_state(a, 0), 1);
+    assert.equal(e.avr_clock_divider(a), 8);
+    assert.equal(e.avr_clock_hz(a), 1000000);
+  });
+});
+
+test('ATtiny85 port B: DDRB, PORTB, PUD, the PINB synchronizer and PINB toggling', async () => {
+  // 2586Q 10.2.1-10.2.4 (p. 54-55), Table 10-1: PORTB0 = 1 with DDB0 = 0 is a pull-up; PUD (MCUCR
+  // bit 6, 7.5.1, p. 37) disables it. PINB is one clock behind a software assigned level: the IN
+  // right after the OUT reads the old value, after a NOP the new one (Figure 10-4). Writing one
+  // to PINB1 toggles PORTB1 (10.2.2).
+  await withTiny85([
+    ldi(16, 0x01), out(T85.PORTB, 16), inp(19, T85.PINB), NOP, inp(17, T85.PINB),
+    ldi(16, 0x40), out(T85.MCUCR, 16), NOP, inp(18, T85.PINB),
+    ldi(16, 0x02), out(T85.DDRB, 16), out(T85.PINB, 16), inp(20, T85.PORTB),
+    sbi(T85.PINB, 1), inp(21, T85.PORTB), LOOP,
+  ], (e, a) => {
+    e.avr_run(a, 1000);
+    assert.equal(e.avr_gpio_state(a, 0), 3);
+    settle(e, a);
+    assert.equal(e.avr_data_read(a, 19) & 1, 0);
+    assert.equal(e.avr_data_read(a, 17) & 1, 1);
+    assert.equal(e.avr_data_read(a, 18) & 1, 0);
+    assert.equal(e.avr_gpio_state(a, 0), 0);
+    assert.equal(e.avr_data_read(a, 20), 0x03);
+    assert.equal(e.avr_data_read(a, 21), 0x01);
+    assert.equal(e.avr_gpio_state(a, 1), 1);
+  });
+  // DDRB and PORTB bits 7:6 are reserved (10.4.2, 10.4.3, p. 64). An external level reaches PINB
+  // through the synchronizer after the next clock edge (Figure 10-3, p. 55).
+  await withTiny85([
+    ldi(16, 0xc0), out(T85.DDRB, 16), out(T85.PORTB, 16), inp(17, T85.DDRB), inp(18, T85.PORTB),
+    LOOP,
+  ], (e, a) => {
+    settle(e, a);
+    assert.equal(e.avr_data_read(a, 17), 0);
+    assert.equal(e.avr_data_read(a, 18), 0);
+    e.avr_gpio_input(a, 3, 1);
+    assert.equal(e.avr_data_read(a, T85.PINB + 0x20) & 0x08, 0);
+    e.avr_run(a, 16);
+    assert.equal(e.avr_data_read(a, T85.PINB + 0x20) & 0x08, 0x08);
+  });
+});
+
+test('ATtiny85 PB5 is RESET: pull-up, external reset with EXTRF, DDRB5 and PORTB5 do not reach the pin', async () => {
+  // 2586Q 10.3.1 (p. 60): with RSTDISBL unprogrammed (Table 20-4, p. 148) the RESET pull-up is on
+  // and the output driver and the digital input are off, so PINB5 reads zero. DDB5 and PORTB5
+  // stay R/W register bits (10.4.2, 10.4.3, p. 64). A low level resets the chip and sets EXTRF
+  // (8.2.2, p. 40; 8.5.1, p. 44).
+  await withTiny85([
+    ldi(16, 0x20), out(T85.DDRB, 16), out(T85.PORTB, 16), ldi(16, 0), out(T85.PORTB, 16),
+    inp(17, T85.DDRB), inp(18, T85.PINB), sbi(T85.DDRB, 0), LOOP,
+  ], (e, a) => {
+    assert.equal(e.avr_gpio_state(a, 5), 3);
+    settle(e, a);
+    assert.equal(e.avr_gpio_state(a, 5), 3);
+    assert.equal(e.avr_gpio_state(a, 0), 1); // The program ran on: no reset of its own.
+    assert.equal(e.avr_data_read(a, T85.MCUSR + 0x20), 0x01); // PORF only.
+    assert.equal(e.avr_data_read(a, 17), 0x20);
+    assert.equal(e.avr_data_read(a, 18) & 0x20, 0);
+    e.avr_gpio_input(a, 5, 0);
+    assert.equal(e.avr_data_read(a, T85.MCUSR + 0x20) & 0x02, 0x02);
+    assert.equal(e.avr_gpio_state(a, 0), 0);
+    const cycles = e.avr_cycles(a);
+    assert.equal(e.avr_run(a, 1000), 0);
+    assert.equal(e.avr_cycles(a), cycles);
+    e.avr_gpio_input(a, 5, 1);
+    settle(e, a);
+    assert.equal(e.avr_gpio_state(a, 0), 1);
+    assert.equal(e.avr_gpio_state(a, 5), 3);
+  });
+});
+
+// Reset: RJMP 15. INT0 vector 0x0001: RJMP 21. Main at 15 selects ISC01:00, enables INT0, SEI.
+// The handler at 21 counts in r20.
+const int0Program = (isc) => place(
+  [0, [rjmp(14), rjmp(19)]],
+  [15, [ldi(16, isc), out(T85.MCUCR, 16), ldi(16, 0x40), out(T85.GIMSK, 16), SEI, LOOP]],
+  [21, [inc(20), RETI]],
+);
+
+test('ATtiny85 INT0 on PB2: low level, any change, falling and rising edge', async () => {
+  // 2586Q Table 9-1 (p. 48): INT0 vector 0x0001. 9.2 (p. 49), Table 9-2 (p. 51): ISC01:00 = 00
+  // low level, 01 any change, 10 falling, 11 rising edge. INT0 is PB2 (Table 10-3, p. 60); the
+  // ATtiny13A had it on PB1. INTF0 is always cleared in the low-level mode (9.3.3, p. 52).
+  const count = (e, a) => e.avr_data_read(a, 20);
+  const drive = (e, a, gpio, level) => { e.avr_gpio_input(a, gpio, level); settle(e, a); };
+  await withTiny85(int0Program(2), (e, a) => {
+    drive(e, a, 2, 1);
+    assert.equal(count(e, a), 0);
+    drive(e, a, 1, 1);
+    drive(e, a, 1, 0);
+    assert.equal(count(e, a), 0); // PB1 is not INT0 on this chip.
+    drive(e, a, 2, 0);
+    assert.equal(count(e, a), 1);
+    drive(e, a, 2, 1);
+    assert.equal(count(e, a), 1);
+    drive(e, a, 2, 0);
+    assert.equal(count(e, a), 2);
+    assert.equal(e.avr_halted(a), 0);
+  });
+  await withTiny85(int0Program(3), (e, a) => {
+    drive(e, a, 2, 0);
+    drive(e, a, 2, 1);
+    assert.equal(count(e, a), 1);
+    drive(e, a, 2, 0);
+    assert.equal(count(e, a), 1);
+    drive(e, a, 2, 1);
+    assert.equal(count(e, a), 2);
+  });
+  await withTiny85(int0Program(1), (e, a) => {
+    drive(e, a, 2, 0);
+    drive(e, a, 2, 1);
+    assert.equal(count(e, a), 1);
+    drive(e, a, 2, 0);
+    assert.equal(count(e, a), 2);
+    drive(e, a, 2, 1);
+    assert.equal(count(e, a), 3);
+  });
+  await withTiny85(int0Program(0), (e, a) => {
+    drive(e, a, 2, 1);
+    assert.equal(count(e, a), 0);
+    // A held low level requests the interrupt again after every RETI: about 13 CPU clocks per
+    // round (4 to enter, RJMP 2, INC 1, RETI 4, one main instruction), 100 clocks here.
+    e.avr_gpio_input(a, 2, 0);
+    e.avr_run(a, 800);
+    assert.ok(count(e, a) >= 2, `count ${count(e, a)}`);
+    assert.equal(e.avr_data_read(a, T85.GIFR + 0x20) & 0x40, 0);
+    drive(e, a, 2, 1);
+    const held = count(e, a);
+    settle(e, a);
+    assert.equal(count(e, a), held);
+    assert.equal(e.avr_halted(a), 0);
+  });
+});
+
+// Reset: RJMP 15. PCINT0 vector 0x0002: RJMP 21. Main at 15 sets PCMSK, PCIE and optionally SEI.
+// The handler at 21 counts in r21.
+const pcintProgram = (mask, sei) => place(
+  [0, [rjmp(14)]],
+  [2, [rjmp(18)]],
+  [15, [ldi(16, mask), out(T85.PCMSK, 16), ldi(16, 0x20), out(T85.GIMSK, 16), ...(sei ? [SEI] : []), LOOP]],
+  [21, [inc(21), RETI]],
+);
+
+test('ATtiny85 PCINT: PCMSK selects PB0-PB4, PCIF, vector 0x0002', async () => {
+  // 2586Q 9.2 (p. 49), 9.3.2-9.3.4 (p. 51-52), Table 9-1 (p. 48): any change on a pin enabled in
+  // PCMSK sets PCIF and, with PCIE and I, enters PCINT0 at 0x0002, which clears PCIF.
+  const count = (e, a) => e.avr_data_read(a, 21);
+  await withTiny85(pcintProgram(0x1f, true), (e, a) => {
+    settle(e, a);
+    let expected = 0;
+    for (let gpio = 0; gpio <= 4; gpio++) {
+      for (const level of [1, 0]) {
+        e.avr_gpio_input(a, gpio, level);
+        settle(e, a);
+        assert.equal(count(e, a), ++expected, `PB${gpio} -> ${level}`);
+      }
+    }
+    assert.equal(e.avr_data_read(a, T85.GIFR + 0x20) & 0x20, 0);
+    assert.equal(e.avr_halted(a), 0);
+  });
+  await withTiny85(pcintProgram(0x10, false), (e, a) => {
+    settle(e, a);
+    e.avr_gpio_input(a, 3, 1);
+    settle(e, a);
+    assert.equal(e.avr_data_read(a, T85.GIFR + 0x20) & 0x20, 0); // PB3 is masked.
+    e.avr_gpio_input(a, 4, 1);
+    settle(e, a);
+    assert.equal(e.avr_data_read(a, T85.GIFR + 0x20) & 0x20, 0x20);
+    assert.equal(count(e, a), 0); // I is clear.
+  });
+});
+
+test('ATtiny85 vector table: TIMER0_OVF at 0x0005', async () => {
+  // 2586Q Table 9-1 (p. 48). Timer0 in normal mode on clkI/O (CS0 = 001, Table 11-9, p. 80) sets
+  // TOV0, TIFR bit 1 (11.9.8, p. 81), after 256 CPU clocks; TOIE0 is TIMSK bit 1 (11.9.7, p. 81).
+  // Entering the vector clears TOV0 and stacks the return address, word 21 of the loop.
+  const words = place(
+    [0, [rjmp(14)]],
+    [5, [sbi(T85.PORTB, 0), RETI]],
+    [15, [sbi(T85.DDRB, 0), ldi(16, 0x01), out(T85.TCCR0B, 16), ldi(16, 0x02), out(T85.TIMSK, 16), SEI,
+      LOOP]],
+  );
+  await withTiny85(words, (e, a) => {
+    e.avr_run(a, 10000);
+    assert.equal(e.avr_gpio_state(a, 0), 1);
+    e.avr_run(a, 10000);
+    assert.equal(e.avr_gpio_state(a, 0), 2);
+    assert.equal(e.avr_data_read(a, T85.TIFR + 0x20) & 0x02, 0);
+    assert.equal(e.avr_data_read(a, T85.SPL + 0x20), 0x5d);
+    assert.equal(e.avr_data_read(a, T85.SPH + 0x20), 0x02);
+    assert.equal(e.avr_data_read(a, 0x25e), 0x00);
+    assert.equal(e.avr_data_read(a, 0x25f), 21);
+    assert.equal(e.avr_halted(a), 0);
+  });
+});
+
+test('ATtiny85 vector table: WDT at 0x000C', async () => {
+  // 2586Q Table 9-1 (p. 48). WDIE with WDE = 0 is the interrupt mode (Table 8-2, p. 45); WDP = 0000
+  // times out after 2K cycles of the 128 kHz oscillator, 16 ms (Table 8-3, p. 46), 128000 cycles of
+  // the 8 MHz source. The vector clears WDIF (8.5.2, p. 45); no reset, so WDRF stays clear.
+  const words = place(
+    [0, [rjmp(14)]],
+    [12, [sbi(T85.PORTB, 0), RETI]],
+    [15, [sbi(T85.DDRB, 0), ldi(16, 0x40), out(T85.WDTCR, 16), SEI, LOOP]],
+  );
+  await withTiny85(words, (e, a) => {
+    e.avr_run(a, 10000);
+    assert.equal(e.avr_gpio_state(a, 0), 1);
+    e.avr_run(a, 110000);
+    assert.equal(e.avr_gpio_state(a, 0), 1);
+    e.avr_run(a, 40000);
+    assert.equal(e.avr_gpio_state(a, 0), 2);
+    assert.equal(e.avr_data_read(a, T85.WDTCR + 0x20) & 0x80, 0);
+    assert.equal(e.avr_data_read(a, T85.MCUSR + 0x20) & 0x08, 0);
+    assert.equal(e.avr_halted(a), 0);
+  });
+});
+
+test('ATtiny85 serves pending interrupts lowest vector first', async () => {
+  // 2586Q 4.7 (p. 12): the lower the vector address, the higher the priority. ADIF and OCF0A are
+  // both pending when SEI takes effect; ADC (0x0008) must run before TIMER0_COMPA (0x000A).
+  // ADEN | ADSC | ADIE with prescaler 2 (17.13.2, p. 136); OCIE0A is TIMSK bit 4 (11.9.7, p. 81);
+  // OCR0A = TCNT0 = 0 match on the first timer clock. Each handler records its vector and the
+  // other source's register, to show that request was still pending, and stops.
+  const words = place(
+    [0, [rjmp(14)]],
+    [8, [rjmp(30 - 8 - 1)]],
+    [10, [rjmp(34 - 10 - 1)]],
+    [15, [ldi(16, 0x10), out(T85.TIMSK, 16), ldi(16, 0xc8), out(T85.ADCSRA, 16), ldi(16, 0x01),
+      out(T85.TCCR0B, 16), sbis(T85.ADCSRA, 4), rjmp(-2), SEI, LOOP]],
+    [30, [ldi(18, 8), inp(19, T85.TIFR), LOOP]],
+    [34, [ldi(18, 10), inp(19, T85.ADCSRA), LOOP]],
+  );
+  await withTiny85(words, (e, a) => {
+    e.avr_analog_input(a, 0, 0);
+    settle(e, a);
+    assert.equal(e.avr_data_read(a, 18), 8);
+    assert.equal(e.avr_data_read(a, 19) & 0x10, 0x10); // OCF0A still pending.
+    assert.equal(e.avr_halted(a), 0);
+  });
+});
+
+test('ATtiny13A keeps its own vector order for pending interrupts', async () => {
+  // DS40002307A vector table: TIM0_COMPA is 0x0006 and ADC 0x0009, so the same setup as above
+  // enters Timer0 compare A first. OCIE0A is TIMSK0 bit 2 on this chip.
+  const words = place(
+    [0, [rjmp(14)]],
+    [6, [rjmp(34 - 6 - 1)]],
+    [9, [rjmp(30 - 9 - 1)]],
+    [15, [ldi(16, 0x04), out(0x39, 16), ldi(16, 0xc8), out(0x06, 16), ldi(16, 0x01),
+      out(T13.TCCR0B, 16), sbis(0x06, 4), rjmp(-2), SEI, LOOP]],
+    [30, [ldi(18, 9), inp(19, 0x38), LOOP]],
+    [34, [ldi(18, 6), inp(19, 0x06), LOOP]],
+  );
+  await withTiny(words, (e, a) => {
+    e.avr_analog_input(a, 0, 0);
+    settle(e, a);
+    assert.equal(e.avr_data_read(a, 18), 6);
+    assert.equal(e.avr_data_read(a, 19) & 0x10, 0x10); // ADIF still pending.
+    assert.equal(e.avr_halted(a), 0);
+  });
+});
+
+test('ATtiny85 reads fuse and lock bytes through RFLB', async () => {
+  // 2586Q 19.6.1-19.6.2 (p. 143-144): RFLB | SPMEN, then LPM within three cycles with Z = 0 (low
+  // fuse), 1 (lock bits), 2 (extended fuse), 3 (high fuse); both bits clear after the LPM.
+  // Factory values: Tables 20-3 to 20-5 (p. 148-149); unprogrammed lock bits read one (19.6).
+  // SPMCSR bits 7:6 are reserved (19.9.1, p. 145). Without RFLB, LPM reads the flash.
+  const read = (z, d) => [ldi(30, z), ldi(16, 0x09), out(T85.SPMCSR, 16), lpm(d)];
+  await withTiny85([
+    ldi(31, 0),
+    ...read(0, 17), ...read(1, 19), ...read(2, 20), ...read(3, 18),
+    inp(21, T85.SPMCSR),
+    ldi(30, 3), ldi(16, 0xc9), out(T85.SPMCSR, 16), inp(23, T85.SPMCSR), lpm(24),
+    ldi(30, 0), lpm(22),
+    LOOP,
+  ], (e, a) => {
+    settle(e, a);
+    assert.equal(e.avr_data_read(a, 17), 0x62);
+    assert.equal(e.avr_data_read(a, 18), 0xdf);
+    assert.equal(e.avr_data_read(a, 19) & 0x03, 0x03);
+    assert.equal(e.avr_data_read(a, 20), 0xff);
+    assert.equal(e.avr_data_read(a, 21), 0);
+    assert.equal(e.avr_data_read(a, 23), 0x09);
+    assert.equal(e.avr_data_read(a, 24), 0xdf);
+    assert.equal(e.avr_data_read(a, 22), 0xf0); // Low byte of LDI r31,0 (0xe0f0) at flash 0.
+    assert.equal(e.avr_data_read(a, T85.SPMCSR + 0x20), 0);
+  });
+});
+
+test('ATtiny85 SPM has no effect with the factory SELFPRGEN fuse', async () => {
+  // 2586Q 19 (p. 141): SPM is disabled until SELFPRGEN, extended fuse bit 0 (Table 20-3, p. 148),
+  // is programmed; the factory extended fuse leaves it unprogrammed.
+  await withTiny85([SPM, sbi(T85.DDRB, 0), LOOP], (e, a) => {
+    settle(e, a);
+    assert.equal(e.avr_halted(a), 0);
+    assert.equal(e.avr_gpio_state(a, 0), 1);
+  });
+});

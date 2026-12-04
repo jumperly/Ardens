@@ -32,8 +32,9 @@ constexpr Pin pins328p[] = {
     {addr::PINB,4},{addr::PINB,5},{addr::PINC,0},{addr::PINC,1},
     {addr::PINC,2},{addr::PINC,3},{addr::PINC,4},{addr::PINC,5},
 };
-// Jumperly GPIO numbering for the ATtiny13A package: PB0 through PB5.
-constexpr Pin pins13a[] = {
+// Jumperly GPIO numbering for the tiny packages (ATtiny13A, ATtiny85): PB0
+// through PB5, PINB at data address 0x36 on both.
+constexpr Pin pins_tiny[] = {
     {0x36,0},{0x36,1},{0x36,2},{0x36,3},{0x36,4},{0x36,5},
 };
 // Arduino AVR core variants/mega/pins_arduino.h.
@@ -107,6 +108,12 @@ struct Avr {
             cpu.fuse_hi = 0xff;
             cpu.fuse_ext = 0xff;
         }
+        if(cpu.is_tiny85()) {
+            // Factory fuses, 2586Q Tables 20-3 to 20-5 (p. 148-149).
+            cpu.fuse_lo = 0x62;
+            cpu.fuse_hi = 0xdf;
+            cpu.fuse_ext = 0xff;
+        }
         cpu.prog.fill(0xff);
         cpu.reset();
         cpu.jumperly_owner = this;
@@ -167,12 +174,12 @@ struct Avr {
         return (cpu.data[ddr] & mask) && !(cpu.data[ddr + 1] & mask) ? 1u : 0u;
     }
     unsigned pin_count() const {
-        return cpu.is_tiny() ? std::size(pins13a) : cpu.is_2560() ? std::size(pins2560) :
+        return cpu.is_tiny() ? std::size(pins_tiny) : cpu.is_2560() ? std::size(pins2560) :
             cpu.is_328p() ? std::size(pins328p) : std::size(pins);
     }
     Pin pin(unsigned gpio) const {
         if(gpio >= pin_count()) return {};
-        return cpu.is_tiny() ? pins13a[gpio] : cpu.is_2560() ? pins2560[gpio] :
+        return cpu.is_tiny() ? pins_tiny[gpio] : cpu.is_2560() ? pins2560[gpio] :
             cpu.is_328p() ? pins328p[gpio] : pins[gpio];
     }
     unsigned pin_sync_count() const {
@@ -300,6 +307,7 @@ struct Avr {
             cpu.data[t.ddrb] = 0;
             cpu.data[t.portb] = 0;
             cpu.data[addr::SPL] = uint8_t(cpu.data_size() - 1); // RAMEND
+            if(t.sph_mask) cpu.data[addr::SPH] = uint8_t((cpu.data_size() - 1) >> 8);
             cpu.timer0.ocA = cpu.timer0.ocB = false;
             pin_sync_target.fill(0);
             pin_sync_sample.fill(0);
@@ -426,7 +434,9 @@ struct Avr {
             const uint8_t mask = uint8_t(1u << gpio);
             const bool reset_pin = gpio == 5 && !cpu.RSTDISBL();
             bool high = false;
-            if(reset_pin) high = inputs[gpio] != 0;
+            // The ATtiny85 RESET input has its digital input off (2586Q
+            // 10.3.1), so PINB5 reads zero there.
+            if(reset_pin) high = t.reset_pin_in_pinb && inputs[gpio] != 0;
             else if(ddr & mask) {
                 high = (port & mask) != 0;
                 if(gpio == 0 && ((cpu.data[t.tccr0a] >> 6) & 3)) high = cpu.timer0.ocA;
@@ -439,7 +449,7 @@ struct Avr {
         }
 
         // Pin change and INT0 logic see the pad. PINB is the synchronizer
-        // output, one system clock behind it (DS40002307A 10.2.4): an
+        // output, one system clock behind it (DS40002307A and 2586Q 10.2.4): an
         // OUT/SBI changes the pad at the end of its instruction, so the IN
         // right after it still reads the previous sample, as does a level a
         // circuit returns in reply to that pad change.
@@ -461,7 +471,8 @@ struct Avr {
 
         // INTF0 is always cleared in the low-level mode, whose request is the
         // live pin level (check_all_interrupts). Edges are sampled by clkI/O,
-        // which ADC Noise Reduction and Power-down stop (8126 9.2, 9.3.3).
+        // which ADC Noise Reduction and Power-down stop (8126 and 2586Q 9.2,
+        // 9.3.3).
         const uint8_t int0 = t.int0_bit;
         const uint8_t sense = cpu.data[t.mcucr] & 3;
         const bool int0_changed = ((old ^ pinb) & int0) != 0;
@@ -1450,7 +1461,7 @@ struct Avr {
         v[i] = cpu.data[addr::MCUCR] & 0x10;
         return v;
     }
-    uint32_t run_tiny13a(uint32_t budget) {
+    uint32_t run_tiny(uint32_t budget) {
         if(!cpu.RSTDISBL() && inputs[5] == 0) return 0;
         if(!cpu.program_loaded || pending != NONE) return 0;
         const uint64_t start = oscillator_cycles;
@@ -1480,7 +1491,7 @@ struct Avr {
 extern "C" {
 Avr* avr_new() { return new Avr(); }
 Avr* avr_new_device(uint32_t device) {
-    if(device > uint32_t(avr_device_t::attiny13a)) return nullptr;
+    if(device > uint32_t(avr_device_t::attiny85)) return nullptr;
     return new Avr(static_cast<avr_device_t>(device));
 }
 void avr_delete(Avr* a) { delete a; }
@@ -1654,7 +1665,7 @@ uint32_t avr_uart_baud(Avr* a) {
 }
 uint32_t avr_run(Avr* a, uint32_t budget) {
     auto& c = a->cpu;
-    if(c.is_tiny()) return a->run_tiny13a(budget);
+    if(c.is_tiny()) return a->run_tiny(budget);
     auto start = a->oscillator_cycles;
     if(!c.program_loaded || a->pending != Avr::NONE) return 0;
     auto before = a->outputs();
