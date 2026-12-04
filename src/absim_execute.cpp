@@ -1095,8 +1095,10 @@ ARDENS_FORCEINLINE static void write_io_bit(atmega32u4_t& cpu, avr_instr_t i, bo
         // the ATmega flag/PIN list below does not apply (on the ATtiny13A
         // those addresses are ADCSRB, ADCSRA, PCMSK, PINB, DDRB, PORTB and
         // EECR). SBI/CBI change only the specified bit (8126 and 2586Q 5.4);
-        // on PINB that bit toggles PORTB. ADCSRA and ACSR keep the
-        // read-modify-write their flag notes describe (ADIF, ACI).
+        // on PINB that bit toggles PORTB. ADCSRA keeps a read-modify-write:
+        // the ADIF description of both datasheets says SBI and CBI on
+        // ADCSRA can disable a pending interrupt (DS40002307A 14.12.2,
+        // p. 99; 2586Q 17.13.2, p. 136).
         if(data_addr == cpu.tiny().pinb)
         {
             cpu.st_ior<merged>(i.dst, set ? i.src : 0);
@@ -1112,6 +1114,12 @@ ARDENS_FORCEINLINE static void write_io_bit(atmega32u4_t& cpu, avr_instr_t i, bo
             return;
         }
         uint8_t x = cpu.ld_ior<merged>(i.dst);
+        // ACSR: ACI (bit 4) is write-one-to-clear and its description has
+        // no read-modify-write caveat, so SBI/CBI on another bit write a
+        // zero to it and a pending ACI stays (DS40002307A 5.4, p. 26,
+        // register summary note 2, p. 165, and 13.2.2, p. 86; 2586Q 5.4,
+        // p. 20, register summary note 3, p. 201, and 16.2.2, p. 120).
+        if(data_addr == cpu.tiny().acsr && i.src != 0x10) x &= uint8_t(~0x10);
         cpu.st_ior<merged>(i.dst, set ? x | i.src : x & ~i.src);
         return;
     }

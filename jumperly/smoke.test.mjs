@@ -538,6 +538,19 @@ test('ATtiny13A DIDR0 keeps ADC0D and ADC2D', async () => {
   });
 });
 
+test('ATtiny13A SBI and CBI on ACSR change only the addressed bit', async () => {
+  // DS40002307A 5.4 (p. 26) and register summary note 2 (p. 165): CBI and SBI operate on the specified
+  // bit only; the ACI description has no read-modify-write caveat (13.2.2, p. 86). ACSR is I/O 0x08.
+  // The ATtiny13A profile does not model the comparator, so ACI is never set and the pending-ACI cases
+  // of the ATtiny85 tests cannot be reached; this checks that the other bits keep their values.
+  const ACSR = 0x08;
+  await withTiny([ldi(16, 0x82), out(ACSR, 16), sbi(ACSR, 3), cbi(ACSR, 1), sbi(ACSR, 0), cbi(ACSR, 7),
+    inp(17, ACSR), LOOP], (e, a) => {
+    settle(e, a);
+    assert.equal(e.avr_data_read(a, 17) & ~0x20, 0x09); // ACO (bit 5) is not modelled
+  });
+});
+
 // ATtiny85 I/O space addresses, 2586Q register summary (section 23, p. 200). The data space
 // address is the I/O address + 0x20.
 const T85 = {
@@ -2379,6 +2392,59 @@ test('ATtiny85 comparator: ACD switches it off; it wakes the CPU from Idle only'
       assert.equal(e.avr_data_read(a, 20) > 0, wakes, `SM ${sm}`);
     });
   }
+});
+
+// SBI and CBI on ACSR (I/O 0x08). "the CBI and SBI instructions will only operate on the specified
+// bit, and can therefore be used on registers containing such Status Flags" (5.4, p. 20; register
+// summary note 3, p. 201); the ACI description has no read-modify-write caveat (16.2.2, p. 120),
+// unlike ADIF (17.13.2, p. 136). AIN1 1000 mV; AIN0 going from 500 to 2000 mV is a rising output
+// edge, which sets ACI with ACIS = 00 (any change) and 11 (rising) (Table 16-2, p. 121).
+const raiseAco = (e, a) => {
+  e.avr_analog_input(a, 5, 1000);
+  e.avr_analog_input(a, 4, 500);
+  runClocks(e, a, 50);
+  e.avr_analog_input(a, 4, 2000);
+};
+
+test('ATtiny85 SBI ACSR,ACIE with a pending ACI: the interrupt follows SEI (vector 0x0007)', async () => {
+  // ACI is set while ACIE = 0; the program waits for it, sets ACIE with SBI and enables interrupts.
+  // ACI must survive the SBI, so vector 0x0007 runs once and its entry clears ACI.
+  const words = place(
+    [0, [rjmp(14)]],
+    [7, [rjmp(40 - 7 - 1)]],
+    [15, [sbis(T85.ACSR, 4), rjmp(-2), sbi(T85.ACSR, 3), SEI, NOP, NOP, LOOP]],
+    [40, [inc(20), RETI]],
+  );
+  await withTiny85(words, (e, a) => {
+    raiseAco(e, a);
+    runClocks(e, a, 100);
+    assert.equal(e.avr_data_read(a, 20), 1);
+    assert.equal(ioRead(e, a, T85.ACSR) & (AC.ACI | AC.ACIE), AC.ACIE);
+  });
+});
+
+test('ATtiny85 CBI on another ACSR bit leaves a pending ACI set', async () => {
+  // ACIS = 11 (rising); after ACI is set CBI ACSR,0 selects 10 (falling) with ACIE = 0, as 16.2.2
+  // (p. 121) asks for an ACIS change. ACI stays set, ACIS1 stays one.
+  const words = [...setIo(T85.ACSR, 0x03), sbis(T85.ACSR, 4), rjmp(-2), cbi(T85.ACSR, 0),
+    inp(21, T85.ACSR), LOOP];
+  await withTiny85(words, (e, a) => {
+    raiseAco(e, a);
+    settle(e, a);
+    assert.equal(e.avr_data_read(a, 21) & ~AC.ACO, AC.ACI | 0x02);
+  });
+});
+
+test('ATtiny85 SBI ACSR,ACI clears ACI; CBI ACSR,ACI writes a zero to it, which has no effect', async () => {
+  // ACI "is cleared by writing a logic one to the flag" (16.2.2, p. 120).
+  const words = [sbis(T85.ACSR, 4), rjmp(-2), cbi(T85.ACSR, 4), inp(22, T85.ACSR), sbi(T85.ACSR, 4),
+    inp(23, T85.ACSR), LOOP];
+  await withTiny85(words, (e, a) => {
+    raiseAco(e, a);
+    settle(e, a);
+    assert.equal(e.avr_data_read(a, 22) & ~AC.ACO, AC.ACI);
+    assert.equal(e.avr_data_read(a, 23) & ~AC.ACO, 0);
+  });
 });
 
 // USI (2586Q 15, p. 108-118; facts section 8 and 12.1). USICR bits (15.5.4, p. 116), USISR bits
