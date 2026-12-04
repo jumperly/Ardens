@@ -319,6 +319,7 @@ void atmega32u4_t::soft_reset(bool power_on)
         {
             tiny85_timer1_reset();
             tiny85_analog_reset();
+            tiny85_usi_reset();
         }
         if(jumperly_reset) jumperly_reset(*this);
         return;

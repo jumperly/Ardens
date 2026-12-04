@@ -2380,3 +2380,429 @@ test('ATtiny85 comparator: ACD switches it off; it wakes the CPU from Idle only'
     });
   }
 });
+
+// USI (2586Q 15, p. 108-118; facts section 8 and 12.1). USICR bits (15.5.4, p. 116), USISR bits
+// (15.5.3, p. 115); USI_START is vector 0x000D and USI_OVF 0x000E (Table 9-1, p. 48); PRUSI is PRR
+// bit 1 (7.5.2, p. 38). Pin states from avr_gpio_state: 0 released, 1 low, 2 high, 3 pull-up.
+const USI = {
+  SISIE: 0x80, OIE: 0x40, WM1: 0x20, WM0: 0x10, CS1: 0x08, CS0: 0x04, CLK: 0x02, TC: 0x01,
+  SIF: 0x80, OIF: 0x40, PF: 0x20, DC: 0x10, PRUSI: 0x02,
+};
+const ori = (d, k) => 0x6000 | ((k & 0xf0) << 4) | ((d - 16) << 4) | (k & 0x0f);
+const mov = (d, r) => 0x2c00 | ((r & 0x10) << 5) | (d << 4) | (r & 0x0f);
+// One CPU clock per call: avr_run finishes the instruction it starts.
+const step = (e, a) => e.avr_run(a, e.avr_clock_divider(a));
+const stepUntil = (e, a, done, what, limit = 4000) => {
+  for (let i = 0; i < limit; i++) {
+    if (done()) return;
+    step(e, a);
+  }
+  assert.fail(`not reached: ${what}`);
+};
+const bitsOf = (byte) => Array.from({ length: 8 }, (_, i) => (byte >> (7 - i)) & 1);
+// USI_START at 0x000D and USI_OVF at 0x000E jump to handlers at words 200 and 220; main starts at 15.
+const usiProgram = (main, start = [RETI], overflow = [RETI], extra = []) => place(
+  [0, [rjmp(14)]],
+  [13, [rjmp(200 - 13 - 1)]],
+  [14, [rjmp(220 - 14 - 1)]],
+  [15, main],
+  [200, start],
+  [220, overflow],
+  ...extra,
+);
+
+// The chip is an SPI master that toggles USCK (PB2) with USITC. The host puts the bit of `rx` on DI
+// (PB0) before each sampling edge (rising in mode 0, falling in mode 1) and records DO (PB1) at the
+// sampling edges, where a slave reads it.
+const clockoutUSI = (e, a, rx, mode1) => {
+  const sampled = [];
+  let toggles = 0;
+  e.avr_gpio_input(a, 0, (rx >> 7) & 1);
+  for (let edge = 1; edge <= 16; edge++) {
+    const before = e.avr_gpio_state(a, 2);
+    stepUntil(e, a, () => e.avr_gpio_state(a, 2) !== before, `USCK edge ${edge}`);
+    toggles++;
+    const rising = e.avr_gpio_state(a, 2) === 2;
+    if (rising !== mode1) {
+      sampled.push(e.avr_gpio_state(a, 1) === 2 ? 1 : 0);
+      const next = Math.min(sampled.length, 7);
+      e.avr_gpio_input(a, 0, (rx >> (7 - next)) & 1);
+    }
+  }
+  return { sampled, toggles };
+};
+
+test('ATtiny85 USI three-wire, SPI.cpp clockoutUSI', async () => {
+  // SPI.begin() (ATC SPI.cpp:262-267) with SPISettings() (SPI.h:406-415): USICR = USIWM0 | USICS1 |
+  // USICLK, USCK (PB2) and DO (PB1) outputs, DI (PB0) input. clockoutUSI (SPI.cpp:396-403): tmp =
+  // USICR | USITC; USISR = USIOIF; USIDR = data; 16 times USICR = tmp (the _delay_loop_1 between the
+  // writes only stretches the time); return USIDR. Mode 0 (15.3.1, p. 110): DI is sampled at rising
+  // USCK edges and DO changes at falling ones, so DO shows 0xA5 MSB first at the rising edges. USITC
+  // toggles PORTB2 (p. 118); with USICS1 = USICLK = 1 it also clocks the counter (Table 15-2), which
+  // overflows after 16 strobes: USIOIF (p. 116), and USIBR gets USIDR (p. 115). In three-wire mode
+  // every USCK edge sets USISIF (p. 115).
+  const words = [
+    ...setIo(T85.USICR, USI.WM0 | USI.CS1 | USI.CLK), sbi(T85.DDRB, 2), sbi(T85.DDRB, 1), cbi(T85.DDRB, 0),
+    inp(17, T85.USICR), ori(17, USI.TC), ...setIo(T85.USISR, USI.OIF), ...setIo(T85.USIDR, 0xa5),
+    ...Array(16).fill(out(T85.USICR, 17)),
+    inp(20, T85.USISR), inp(21, T85.USIDR), inp(22, T85.USIBR), LOOP,
+  ];
+  await withTiny85(words, (e, a) => {
+    stepUntil(e, a, () => e.avr_gpio_state(a, 1) === 2, 'DO shows bit 7 of 0xA5');
+    assert.equal(e.avr_gpio_state(a, 2), 1);
+    const { sampled, toggles } = clockoutUSI(e, a, 0x3c, false);
+    assert.deepEqual(sampled, bitsOf(0xa5));
+    assert.equal(toggles, 16);
+    settle(e, a);
+    assert.equal(e.avr_gpio_state(a, 2), 1);
+    assert.equal(e.avr_data_read(a, 20) & ~USI.DC, USI.SIF | USI.OIF);
+    assert.equal(e.avr_data_read(a, 21), 0x3c);
+    assert.equal(e.avr_data_read(a, 22), 0x3c);
+  });
+});
+
+test('ATtiny85 USI three-wire, mode 1 (USICS0)', async () => {
+  // SPI_MODE1 adds USICS0 (ATC SPI.h:413-414). Mode 1 uses the opposite edges (15.3.1, p. 110): DI
+  // is sampled at falling USCK edges and DO changes at rising ones, so DO shows 0xA5 MSB first at the
+  // falling edges. 16 USITC strobes overflow the counter; USIOIE requests USI_OVF, vector 0x000E,
+  // whose handler counts in r23 and clears USIOIF by writing one (the vector does not, p. 116).
+  const words = usiProgram([
+    ...setIo(T85.USICR, USI.OIE | USI.WM0 | USI.CS1 | USI.CS0 | USI.CLK),
+    sbi(T85.DDRB, 2), sbi(T85.DDRB, 1), cbi(T85.DDRB, 0), SEI,
+    inp(17, T85.USICR), ori(17, USI.TC), ...setIo(T85.USISR, USI.OIF), ...setIo(T85.USIDR, 0xa5),
+    ...Array(16).fill(out(T85.USICR, 17)),
+    inp(21, T85.USIDR), inp(22, T85.USIBR), LOOP,
+  ], [RETI], [inc(23), ...setIo(T85.USISR, USI.OIF), RETI]);
+  await withTiny85(words, (e, a) => {
+    stepUntil(e, a, () => e.avr_gpio_state(a, 2) === 1 && ioRead(e, a, T85.USIDR) === 0xa5, 'USIDR loaded');
+    const { sampled, toggles } = clockoutUSI(e, a, 0x3c, true);
+    assert.deepEqual(sampled, bitsOf(0xa5));
+    assert.equal(toggles, 16);
+    settle(e, a);
+    assert.equal(e.avr_data_read(a, 23), 1);
+    assert.equal(e.avr_data_read(a, 21), 0x3c);
+    assert.equal(e.avr_data_read(a, 22), 0x3c);
+    assert.equal(ioRead(e, a, T85.USISR) & USI.OIF, 0);
+  });
+});
+
+test('ATtiny85 USI clock from Timer0 compare match', async () => {
+  // USICS = 01 clocks USIDR and the counter from Timer0 Compare Match (Table 15-2, p. 118); the
+  // channel is not named, so OCR0B = OCR0A (facts 12.1). CTC with OCR0A = 49 and CS0 = 001: a match
+  // every 50 clocks (11.7.2). TIM0_COMPA (0x000A) counts matches in r21; USI_OVF (0x000E) copies the
+  // count into r22 and counts overflows in r20: the counter overflows after 16 clocks. DI (PB0) is
+  // high, so USIDR fills with ones and, with the internal clock's transparent latch (p. 115), DO (PB1)
+  // goes high at the eighth clock.
+  const words = usiProgram([
+    sbi(T85.DDRB, 1), ...setIo(T85.OCR0A, 49), ...setIo(T85.OCR0B, 49), ...setIo(T85.TCCR0A, 0x02),
+    ...setIo(T85.TIMSK, 0x10), ...setIo(T85.USICR, USI.OIE | USI.WM0 | USI.CS0), SEI,
+    ...setIo(T85.TCCR0B, 0x01), LOOP,
+  ], [RETI], [mov(22, 21), inc(20), ...setIo(T85.USISR, USI.OIF), RETI],
+  [[10, [rjmp(240 - 10 - 1)]], [240, [inc(21), RETI]]]);
+  await withTiny85(words, (e, a) => {
+    e.avr_gpio_input(a, 0, 1);
+    runClocks(e, a, 50 * 7);
+    assert.equal(e.avr_gpio_state(a, 1), 1, 'DO low before the eighth clock');
+    stepUntil(e, a, () => e.avr_data_read(a, 20) === 1, 'first USI overflow', 20000);
+    assert.equal(e.avr_data_read(a, 22), 16);
+    assert.equal(e.avr_gpio_state(a, 1), 2);
+    assert.equal(ioRead(e, a, T85.USIDR), 0xff);
+    stepUntil(e, a, () => e.avr_data_read(a, 20) === 2, 'second USI overflow', 20000);
+    assert.equal(e.avr_data_read(a, 22), 32);
+  });
+});
+
+test('ATtiny85 USI external clock, slave', async () => {
+  // Three-wire slave (15.3.3, p. 111): USICR = USIOIE | USIWM0 | USICS1, USICLK = 0, so the counter
+  // counts both USCK edges and USIDR shifts DI in at rising edges (Table 15-2, p. 118); DO (PB1)
+  // shows USIDR bit 7 through the latch, open while USCK is low in mode 0 (p. 115). The host clocks
+  // 16 edges: the counter steps by one per edge, overflows at the 16th and USI_OVF (0x000E) runs.
+  const words = usiProgram([
+    sbi(T85.DDRB, 1), ...setIo(T85.USIDR, 0xa5), ...setIo(T85.USICR, USI.OIE | USI.WM0 | USI.CS1), SEI, LOOP,
+  ], [RETI], [inc(20), ...setIo(T85.USISR, USI.OIF), RETI]);
+  await withTiny85(words, (e, a) => {
+    e.avr_gpio_input(a, 2, 0);
+    runClocks(e, a, 50);
+    assert.equal(e.avr_gpio_state(a, 1), 2);
+    const rx = 0x3c;
+    const dout = [];
+    for (let edge = 1; edge <= 16; edge++) {
+      const rising = edge % 2 === 1;
+      if (rising) e.avr_gpio_input(a, 0, (rx >> (7 - (edge - 1) / 2)) & 1);
+      e.avr_gpio_input(a, 2, rising ? 1 : 0);
+      runClocks(e, a, 30);
+      if (rising) dout.push(e.avr_gpio_state(a, 1) === 2 ? 1 : 0);
+      if (edge < 16) assert.equal(ioRead(e, a, T85.USISR) & 0x0f, edge, `edge ${edge}`);
+    }
+    assert.deepEqual(dout, bitsOf(0xa5));
+    assert.equal(e.avr_data_read(a, 20), 1);
+    assert.equal(ioRead(e, a, T85.USISR) & 0x0f, 0);
+    assert.equal(ioRead(e, a, T85.USIDR), rx);
+    assert.equal(ioRead(e, a, T85.USIBR), rx);
+  });
+});
+
+// A two-wire bus with pull-ups: a line is high unless the chip pulls it low (state 1) or the other
+// side does (`other[gpio]` false). In two-wire mode the chip only pulls low or releases (Table 15-1,
+// p. 117; Table 10-5, p. 63: PUOV = 0, PVOV = 0), so state 2 or 3 is an error.
+const twoWire = (e, a) => {
+  const other = { 0: true, 2: true };
+  const level = (gpio) => (other[gpio] && e.avr_gpio_state(a, gpio) !== 1 ? 1 : 0);
+  const sync = () => {
+    e.avr_gpio_input(a, 0, level(0));
+    e.avr_gpio_input(a, 2, level(2));
+  };
+  const run = (clocks) => {
+    for (let i = 0; i < clocks; i++) {
+      sync();
+      step(e, a);
+    }
+    sync();
+  };
+  return { other, level, run };
+};
+
+test('ATtiny85 USI two-wire, USI_TWI_Master sequence', async () => {
+  // USI_TWI_Master_Initialise (ATC USI_TWI_Master.c:61-73), the START of USI_TWI_Start_Transceiver_
+  // With_Data (:152-164), the byte write (:178-180) and USI_TWI_Master_Transfer(tempUSISR_8bit =
+  // 0xF0) (:225-243); the DELAY_T2TWI and DELAY_T4TWI loops are left out. USICS1 | USICLK: USIDR
+  // shifts at rising SCL edges, the counter counts USITC strobes (Table 15-2). SDA shows USIDR bit 7
+  // (the latch, open while SCL is low), so the address byte 0x84 appears MSB first at the rising
+  // edges; the own START detector sets USISIF (p. 115); the master reads back what is on the bus.
+  const words = [
+    sbi(T85.PORTB, 0), sbi(T85.PORTB, 2), sbi(T85.DDRB, 2), sbi(T85.DDRB, 0),
+    ...setIo(T85.USIDR, 0xff), ...setIo(T85.USICR, USI.WM1 | USI.CS1 | USI.CLK), ...setIo(T85.USISR, 0xf0),
+    sbi(T85.PORTB, 2), sbis(T85.PINB, 2), rjmp(-2),
+    cbi(T85.PORTB, 0), cbi(T85.PORTB, 2), sbi(T85.PORTB, 0), inp(19, T85.USISR),
+    cbi(T85.PORTB, 2), ...setIo(T85.USIDR, 0x84),
+    ...setIo(T85.USISR, 0xf0), ldi(17, USI.WM1 | USI.CS1 | USI.CLK | USI.TC),
+    out(T85.USICR, 17), sbis(T85.PINB, 2), rjmp(-2), out(T85.USICR, 17), inp(18, T85.USISR), sbrs(18, 6), rjmp(-7),
+    inp(20, T85.USIDR), ...setIo(T85.USIDR, 0xff), sbi(T85.DDRB, 0), inp(21, T85.USISR), LOOP,
+  ];
+  await withTiny85(words, (e, a) => {
+    const bus = twoWire(e, a);
+    // "Verify that SCL becomes high" (:153): held low by the other side, the master issues no START.
+    bus.other[2] = false;
+    bus.run(300);
+    assert.equal(ioRead(e, a, T85.USICR) & 0x30, USI.WM1);
+    assert.equal(bus.level(0), 1, 'no START while SCL is held low');
+    bus.other[2] = true;
+    const trace = [];
+    let releases = 0;
+    let held = null;
+    for (let i = 0; i < 3000; i++) {
+      const scl = e.avr_gpio_state(a, 2);
+      bus.run(1);
+      trace.push([e.avr_gpio_state(a, 0), e.avr_gpio_state(a, 2), bus.level(0), bus.level(2)]);
+      // "Wait for SCL to go high" (:234-235): the third SCL release of the transfer is held low by
+      // the other side; the master waits with SCL released and its counter still.
+      if (scl === 1 && e.avr_gpio_state(a, 2) === 0 && ++releases === 3) {
+        bus.other[2] = false;
+        const count = ioRead(e, a, T85.USISR) & 0x0f;
+        for (let n = 0; n < 100; n++) {
+          bus.run(1);
+          assert.equal(e.avr_gpio_state(a, 2), 0, 'the master waits with SCL released');
+        }
+        held = [count, ioRead(e, a, T85.USISR) & 0x0f];
+        bus.other[2] = true;
+      }
+    }
+    assert.ok(trace.every(([sda, scl]) => sda <= 1 && scl <= 1), 'PB0 and PB2 only low or released');
+    const events = [];
+    for (let i = 1; i < trace.length; i++) {
+      const [, , sda0, scl0] = trace[i - 1];
+      const [, , sda1, scl1] = trace[i];
+      if (scl0 && scl1 && sda0 && !sda1) events.push('S');
+      if (!scl0 && scl1) events.push(sda1);
+    }
+    assert.deepEqual(events, ['S', ...bitsOf(0x84)]);
+    assert.ok(held && held[0] === held[1], `counter during the stretch: ${held}`);
+    assert.equal(e.avr_data_read(a, 19) & USI.SIF, USI.SIF);
+    assert.equal(e.avr_data_read(a, 20), 0x84);
+    assert.equal(e.avr_data_read(a, 21) & USI.OIF, USI.OIF);
+    assert.equal(e.avr_gpio_state(a, 0), 0);
+  });
+});
+
+// USI_TWI_Slave_Initialise (ATC USI_TWI_Slave.c:74-83): SCL and SDA PORT high, SCL output, SDA input,
+// USICR = USISIE | USIWM1 | USICS1, USISR = 0xF0.
+const slaveInit = () => [
+  sbi(T85.PORTB, 2), sbi(T85.PORTB, 0), sbi(T85.DDRB, 2), cbi(T85.DDRB, 0),
+  ...setIo(T85.USICR, USI.SISIE | USI.WM1 | USI.CS1), ...setIo(T85.USISR, 0xf0),
+];
+
+test('ATtiny85 USI start detector', async () => {
+  // Figure 15-6 (p. 114): SDA falling while SCL is high sets USISIF; USISIE requests USI_START,
+  // vector 0x000D. The SCL fall after it engages the hold: the slave pulls SCL low (DDB2 = 1, Table
+  // 10-5) until a one is written to USISIF (p. 115-117). The handler waits for PB3 high, then sets
+  // mode 11 with USIOIE and clears the flags, as the ATC START handler does (USI_TWI_Slave.c:192-199).
+  // In mode 11 SCL is also held after the counter overflows, until USIOIF is cleared (Table 15-1); the
+  // overflow handler waits for PB4 high and clears USIOIF. Released pins have no pull-up in two-wire
+  // mode (Table 15-1; Table 10-5 PUOV = 0) although PORTB0 and PORTB2 are set.
+  const words = usiProgram([...slaveInit(), SEI, LOOP],
+    [inc(20), sbis(T85.PINB, 3), rjmp(-2), ...setIo(T85.USICR, USI.SISIE | USI.OIE | USI.WM1 | USI.WM0 | USI.CS1),
+      ...setIo(T85.USISR, 0xf0), RETI],
+    [inc(21), sbis(T85.PINB, 4), rjmp(-2), ...setIo(T85.USISR, 0x70), RETI]);
+  await withTiny85(words, (e, a) => {
+    e.avr_gpio_input(a, 3, 0);
+    e.avr_gpio_input(a, 4, 0);
+    const bus = twoWire(e, a);
+    bus.run(50);
+    assert.equal(e.avr_gpio_state(a, 0), 0);
+    assert.equal(e.avr_gpio_state(a, 2), 0);
+    bus.other[0] = false; // START
+    bus.run(30);
+    assert.equal(e.avr_data_read(a, 20), 1, 'USI_START entered');
+    assert.equal(ioRead(e, a, T85.USISR) & USI.SIF, USI.SIF);
+    assert.equal(e.avr_gpio_state(a, 2), 0, 'no hold before the SCL fall');
+    bus.other[2] = false;
+    bus.run(20);
+    assert.equal(e.avr_gpio_state(a, 2), 1, 'SCL held after START');
+    bus.other[2] = true;
+    bus.run(50);
+    assert.equal(e.avr_gpio_state(a, 2), 1);
+    assert.equal(bus.level(2), 0);
+    bus.other[2] = false;
+    e.avr_gpio_input(a, 3, 1);
+    bus.run(30);
+    assert.equal(e.avr_gpio_state(a, 2), 0, 'released by writing USISIF');
+    assert.equal(ioRead(e, a, T85.USISR) & USI.SIF, 0);
+    // Address 0x84: USICNT counts 16 SCL edges; SDA changes while SCL is low.
+    for (const bit of bitsOf(0x84)) {
+      bus.other[0] = bit === 1;
+      bus.run(10);
+      bus.other[2] = true;
+      bus.run(10);
+      bus.other[2] = false;
+      bus.run(10);
+    }
+    assert.equal(e.avr_data_read(a, 21), 1, 'USI_OVF entered');
+    assert.equal(ioRead(e, a, T85.USIDR), 0x84);
+    assert.equal(e.avr_gpio_state(a, 2), 1, 'SCL held after the overflow');
+    bus.other[2] = true;
+    bus.run(30);
+    assert.equal(bus.level(2), 0);
+    e.avr_gpio_input(a, 4, 1);
+    bus.run(30);
+    assert.equal(e.avr_gpio_state(a, 2), 0, 'released by writing USIOIF');
+    assert.equal(bus.level(2), 1);
+  });
+  // The detector is asynchronous and wakes the chip from Power-down (15.3.5, p. 114; p. 116).
+  const sleeper = usiProgram([...slaveInit(), ...setIo(T85.MCUCR, 0x30), SEI, SLEEP, sbi(T85.DDRB, 3), LOOP],
+    [inc(20), ...setIo(T85.USISR, USI.SIF), RETI]);
+  await withTiny85(sleeper, (e, a) => {
+    const bus = twoWire(e, a);
+    bus.run(100);
+    assert.equal(e.avr_gpio_state(a, 3), 0, 'asleep');
+    bus.other[0] = false;
+    bus.run(100);
+    assert.equal(e.avr_data_read(a, 20), 1);
+    assert.equal(e.avr_gpio_state(a, 3), 1, 'woken by START');
+  });
+});
+
+test('ATtiny85 USI stop flag', async () => {
+  // USIPF is set when a stop condition, SDA rising while SCL is high, is detected in two-wire mode; it
+  // is no interrupt flag and is cleared by writing one (p. 116). SDA rising while SCL is low is no
+  // STOP. DDB2 = 0 keeps the start detector's hold off the pin (Table 10-5: DDOV = ... x DDB2). The
+  // program clears USIPF when PB3 goes high.
+  const words = [sbi(T85.PORTB, 0), ...setIo(T85.USICR, USI.WM1 | USI.CS1), ...setIo(T85.USISR, 0xf0),
+    sbis(T85.PINB, 3), rjmp(-2), ...setIo(T85.USISR, USI.PF), inp(20, T85.USISR), LOOP];
+  await withTiny85(words, (e, a) => {
+    e.avr_gpio_input(a, 3, 0);
+    const bus = twoWire(e, a);
+    bus.run(30);
+    bus.other[0] = false; // START
+    bus.run(10);
+    bus.other[2] = false;
+    bus.run(10);
+    bus.other[0] = true; // SDA rises while SCL is low
+    bus.run(10);
+    assert.equal(ioRead(e, a, T85.USISR) & USI.PF, 0);
+    bus.other[0] = false;
+    bus.run(10);
+    bus.other[2] = true;
+    bus.run(10);
+    assert.equal(ioRead(e, a, T85.USISR) & USI.PF, 0);
+    bus.other[0] = true; // STOP
+    bus.run(10);
+    assert.equal(ioRead(e, a, T85.USISR) & USI.PF, USI.PF);
+    e.avr_gpio_input(a, 3, 1);
+    bus.run(20);
+    assert.equal(e.avr_data_read(a, 20) & USI.PF, 0);
+  });
+});
+
+test('ATtiny85 USI data collision (USIDC)', async () => {
+  // USIDC reads one when USIDR bit 7 differs from the SDA pin (p. 116). Two-wire mode, no clock
+  // (USICS = 00, the latch is open): USIDR = 0x80 releases SDA; another device pulling SDA low gives
+  // USIDC = 1. After PB3 goes high the program writes USIDR = 0x00 and pulls SDA low itself.
+  const words = [sbi(T85.PORTB, 0), sbi(T85.DDRB, 0), ...setIo(T85.USICR, USI.WM1), ...setIo(T85.USIDR, 0x80),
+    sbis(T85.PINB, 3), rjmp(-2), ...setIo(T85.USIDR, 0x00), LOOP];
+  await withTiny85(words, (e, a) => {
+    e.avr_gpio_input(a, 3, 0);
+    const bus = twoWire(e, a);
+    bus.run(30);
+    assert.equal(e.avr_gpio_state(a, 0), 0);
+    assert.equal(ioRead(e, a, T85.USISR) & USI.DC, 0);
+    bus.other[0] = false;
+    bus.run(10);
+    assert.equal(ioRead(e, a, T85.USISR) & USI.DC, USI.DC);
+    bus.other[0] = true;
+    bus.run(10);
+    assert.equal(ioRead(e, a, T85.USISR) & USI.DC, 0);
+    e.avr_gpio_input(a, 3, 1);
+    bus.run(20);
+    assert.equal(e.avr_gpio_state(a, 0), 1);
+    assert.equal(ioRead(e, a, T85.USISR) & USI.DC, 0);
+  });
+});
+
+test('ATtiny85 PRUSI stops the USI', async () => {
+  // PRUSI shuts the USI down by stopping its clock (7.5.2, p. 38). Software strobe (USICS = 00):
+  // USICLK shifts USIDR and steps the counter (Table 15-2); under PRUSI two strobes and a USITC change
+  // nothing (facts 12.1). Cleared again, two strobes take the counter from 14 through 15 to 0 (USIOIF)
+  // and shift two ones from DI (PB0 high): 0x81 -> 0x03 -> 0x07.
+  const words = [
+    sbi(T85.DDRB, 2), ...setIo(T85.USICR, USI.WM0), ...setIo(T85.USIDR, 0x81), ...setIo(T85.USISR, 0x0e),
+    ...setIo(T85.PRR, USI.PRUSI), ldi(17, USI.WM0 | USI.CLK), out(T85.USICR, 17), out(T85.USICR, 17),
+    ...setIo(T85.USICR, USI.WM0 | USI.TC), inp(20, T85.USISR), inp(21, T85.USIDR), inp(22, T85.PORTB),
+    ...setIo(T85.PRR, 0), out(T85.USICR, 17), out(T85.USICR, 17), inp(23, T85.USISR), inp(24, T85.USIDR), LOOP,
+  ];
+  await withTiny85(words, (e, a) => {
+    e.avr_gpio_input(a, 0, 1);
+    settle(e, a);
+    assert.equal(e.avr_data_read(a, 20) & (USI.OIF | 0x0f), 0x0e);
+    assert.equal(e.avr_data_read(a, 21), 0x81);
+    assert.equal(e.avr_data_read(a, 22) & 0x04, 0);
+    assert.equal(e.avr_data_read(a, 23) & (USI.OIF | 0x0f), USI.OIF);
+    assert.equal(e.avr_data_read(a, 24), 0x07);
+  });
+});
+
+test('ATtiny85 SBI and CBI on USICR and USISR write only the addressed bit', async () => {
+  // Register summary note 3 (p. 201): CBI and SBI operate on the specified bit only. USICR = USIWM0 |
+  // USICS1 | USICLK: USICLK, which reads zero, selects USITC as the counter clock (p. 118), so SBI
+  // USICR,0 (USITC, as ATC clockoutUSI4 does, SPI.cpp:376) steps the counter from 15 to 0: USIOIF.
+  // USCK (PB2) is an input held low, so the toggled PORTB2 makes no edge. The host then raises PB2:
+  // a USCK edge sets USISIF (three-wire mode, p. 115). SBI USISR,6 clears USIOIF and leaves USISIF;
+  // CBI USISR,7 writes nothing; SBI USISR,0 sets counter bit 0; SBI USISR,7 clears USISIF.
+  const words = [
+    ...setIo(T85.USICR, USI.WM0 | USI.CS1 | USI.CLK), ...setIo(T85.USISR, 0x0f), sbi(T85.USICR, 0),
+    inp(19, T85.USISR), sbis(T85.PINB, 2), rjmp(-2),
+    sbi(T85.USISR, 6), inp(20, T85.USISR), cbi(T85.USISR, 7), inp(21, T85.USISR),
+    sbi(T85.USISR, 0), inp(22, T85.USISR), sbi(T85.USISR, 7), inp(23, T85.USISR), LOOP,
+  ];
+  await withTiny85(words, (e, a) => {
+    e.avr_gpio_input(a, 2, 0);
+    runClocks(e, a, 30);
+    e.avr_gpio_input(a, 2, 1);
+    settle(e, a);
+    const masked = (r) => e.avr_data_read(a, r) & ~USI.DC;
+    assert.equal(masked(19), USI.OIF);
+    assert.equal(masked(20), USI.SIF);
+    assert.equal(masked(21), USI.SIF);
+    assert.equal(masked(22), USI.SIF | 1);
+    assert.equal(masked(23), 1);
+  });
+});

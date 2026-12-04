@@ -428,8 +428,10 @@ struct tiny_regs_t
     // Data addresses of the first and last Timer1, PLL and dead time
     // register (absim_tiny85.hpp); 0 on a chip without them.
     uint16_t timer1_first, timer1_last;
-    // PRR bits.
-    uint8_t prtim0, pradc;
+    // USI registers (absim_tiny85.hpp); NONE on a chip without the USI.
+    uint16_t usicr, usisr, usidr, usibr;
+    // PRR bits; prusi is 0 on a chip without the USI.
+    uint8_t prtim0, pradc, prusi;
     // INT0 pad as a port B bit mask.
     uint8_t int0_bit;
     // T0 pad as a port B bit mask; 0 when the external Timer0 clock is not
@@ -455,6 +457,8 @@ struct tiny_regs_t
         tim0_compa_vect, tim0_compb_vect, wdt_vect, adc_vect;
     // Timer1 vectors; 0 (never requested) on a chip without Timer1.
     uint8_t tim1_compa_vect, tim1_ovf_vect, tim1_compb_vect;
+    // USI vectors; 0 (never requested) on a chip without the USI.
+    uint8_t usi_start_vect, usi_ovf_vect;
 
     // Flash and data space (registers, I/O and SRAM) sizes in bytes.
     uint16_t program_size, data_size;
@@ -477,6 +481,7 @@ constexpr tiny_regs_t tiny13a_regs()
     r.ocr0a = 0x56; r.ocr0b = 0x49;
     r.timsk = 0x59; r.tifr = 0x58; r.gtccr = 0x48;
     r.eecr = 0x3c; r.eedr = 0x3d; r.eearl = 0x3e; r.eearh = tiny_regs_t::NONE;
+    r.usicr = r.usisr = r.usidr = r.usibr = tiny_regs_t::NONE;
     r.wdtcr = 0x41; r.clkpr = 0x46; r.prr = 0x45; r.bodcr = 0x50;
     r.osccal = 0x51; r.spmcsr = 0x57;
     r.admux = 0x27; r.adcsra = 0x26; r.adcsrb = 0x23;
@@ -521,6 +526,7 @@ constexpr tiny_regs_t tiny85_regs()
     r.ocr0a = 0x49; r.ocr0b = 0x48;
     r.timsk = 0x59; r.tifr = 0x58; r.gtccr = 0x4c;
     r.eecr = 0x3c; r.eedr = 0x3d; r.eearl = 0x3e; r.eearh = 0x3f;
+    r.usicr = 0x2d; r.usisr = 0x2e; r.usidr = 0x2f; r.usibr = 0x30; // 15.5, p. 115-116
     r.wdtcr = 0x41; r.clkpr = 0x46; r.prr = 0x40; r.bodcr = tiny_regs_t::NONE;
     r.osccal = 0x51; r.spmcsr = 0x57;
     r.admux = 0x27; r.adcsra = 0x26; r.adcsrb = 0x23;
@@ -532,7 +538,7 @@ constexpr tiny_regs_t tiny85_regs()
     r.ocf1a = 0x40; r.ocf1b = 0x20; r.tov1 = 0x04;
     r.timer_flags = 0x7e;
     r.timer1_first = 0x43; r.timer1_last = 0x50; // DTPS1 ... TCCR1 (23, p. 200)
-    r.prtim0 = 0x04; r.pradc = 0x01; // 7.5.2, p. 38
+    r.prtim0 = 0x04; r.pradc = 0x01; r.prusi = 0x02; // 7.5.2, p. 38
     r.int0_bit = 0x04; // PB2 (Table 10-3, p. 60)
     r.t0_bit = 0x04; // PB2 (Table 10-3, p. 60; 11.3.3, p. 67)
     r.mux_mask = 0x0f; // MUX3:0 (17.13.1, p. 134)
@@ -560,6 +566,7 @@ constexpr tiny_regs_t tiny85_regs()
     r.ana_comp_vect = 7; r.adc_vect = 8; r.tim0_compa_vect = 10;
     r.tim0_compb_vect = 11; r.wdt_vect = 12;
     r.tim1_compa_vect = 3; r.tim1_ovf_vect = 4; r.tim1_compb_vect = 9;
+    r.usi_start_vect = 13; r.usi_ovf_vect = 14;
 
     r.program_size = 0x2000; r.data_size = 0x260;
     r.signature[0] = 0x1e; r.signature[1] = 0x93; r.signature[2] = 0x0b;
@@ -811,6 +818,8 @@ struct atmega32u4_t
             }
             if(ptr == t.wdtcr)
                 return ld_handle_wdtcsr(*this, ptr); // WDCE clears four cycles after it is set.
+            if(is_tiny85() && ptr == t.usisr)
+                return tiny85_usi_status(); // USIDC follows the SDA pin (absim_tiny85.hpp).
             if(ptr == t.adch)
             {
                 uint8_t value = data[ptr];
@@ -889,11 +898,14 @@ struct atmega32u4_t
                 if(is_tiny85()) tiny85_adc_poll_trigger();
                 return;
             }
-            // ATtiny85 Timer1, PLL and dead time registers, and the ADC and
-            // comparator registers with ATtiny85 behaviour (absim_tiny85.hpp).
+            // ATtiny85 Timer1, PLL and dead time registers, the ADC and
+            // comparator registers with ATtiny85 behaviour, and the USI
+            // (absim_tiny85.hpp).
             if(ptr >= t.timer1_first && ptr <= t.timer1_last && st_tiny85_timer1(ptr, x))
                 return;
             if(is_tiny85() && st_tiny85_analog(ptr, x))
+                return;
+            if(is_tiny85() && st_tiny85_usi(ptr, x, 0xff))
                 return;
             if(ptr == t.admux) x &= t.admux_mask;
             else if(ptr == t.acsr) // ACO is read-only and ACI is write-one-to-clear.
@@ -1325,6 +1337,30 @@ struct atmega32u4_t
     bool tiny85_comparator_active() const;
     unsigned tiny85_comparator_negative() const;
     void tiny85_comparator_update(int32_t ain0_mv, int32_t negative_mv);
+    // ATtiny85 USI at pin level (2586Q 15); absim_tiny85.hpp.
+    struct tiny85_usi_t
+    {
+        uint8_t pads;    // USCK/SCL and DI/SDA pad levels last seen (port B mask)
+        bool pads_valid; // pads holds a sample (not yet after a reset)
+        bool usiclk;     // USICLK as written: with USICS1 the counter clock select
+        bool latch;      // output latch: USIDR bit 7 for DO or SDA
+        bool start_hold; // start detector SCL hold (Figure 15-6)
+    };
+    tiny85_usi_t tiny85_usi{};
+    void tiny85_usi_reset();
+    bool st_tiny85_usi(uint16_t ptr, uint8_t x, uint8_t mask);
+    uint8_t tiny85_usi_status() const;
+    bool tiny85_usi_pads(uint8_t pads);
+    void tiny85_usi_timer0_match();
+    int tiny85_usi_output(unsigned gpio) const;
+    int tiny85_usi_open_drain(unsigned gpio) const;
+    bool tiny85_usi_requests(bool overflow) const;
+    bool tiny85_usi_stopped() const;
+    bool tiny85_usi_scl_hold() const;
+    void tiny85_usi_edge(uint8_t next);
+    void tiny85_usi_shift();
+    void tiny85_usi_count();
+    void tiny85_usi_latch();
     // Called by the board adapter with the synchronizer's actual sample cycle,
     // not the later instruction boundary at which the host observes it.
     void timer_external_clock_edge(unsigned timer_number, bool rising,

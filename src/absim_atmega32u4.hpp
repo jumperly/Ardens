@@ -676,6 +676,8 @@ void atmega32u4_t::update_tiny_timer(uint32_t cycles)
         if(match_a) data[t.tifr] |= t.ocf0a;
         if(match_b) data[t.tifr] |= t.ocf0b;
         if(tov) data[t.tifr] |= t.tov0;
+        // The ATtiny85 USI clock with USICS = 01 (absim_tiny85.hpp).
+        if(match_a && is_tiny85()) tiny85_usi_timer0_match();
 
         if(!fast_pwm && !phase_correct)
         {
@@ -946,6 +948,9 @@ bool atmega32u4_t::sleep328p_wake_allowed(uint8_t vector) const
         // watchdog; ADC Noise Reduction also on EEPROM ready and ADC
         // conversion complete. INT0 edges need clkI/O.
         const tiny_regs_t& t = tiny();
+        // The ATtiny85 USI start condition wakes from every sleep mode, the
+        // counter overflow from Idle only (2586Q 15.5.3, p. 115-116).
+        if(t.usi_start_vect && vector == t.usi_start_vect) return true;
         if(vector == t.int0_vect) return (data[t.mcucr] & 3) == 0;
         if(vector == t.pcint0_vect || vector == t.wdt_vect) return true;
         return sleep328p_mode == 1 && (vector == t.ee_rdy_vect || vector == t.adc_vect);
@@ -1085,8 +1090,12 @@ ARDENS_FORCEINLINE void atmega32u4_t::check_all_interrupts()
         const bool ana_comp_on = (acsr & 0x18) == 0x18;
         const bool wdt_on = (wdtcr & 0xc0) == 0xc0;
         const bool adc_on = (adcsra & 0x18) == 0x18;
+        // ATtiny85 USI_START and USI_OVF (absim_tiny85.hpp).
+        const bool usi_start_on = is_tiny85() && tiny85_usi_requests(false);
+        const bool usi_ovf_on = is_tiny85() && tiny85_usi_requests(true);
         // Nothing requested: the common case, checked every cycle.
-        if(!(int0_on | pcint0_on | ee_rdy_on | ana_comp_on | wdt_on | adc_on | (timers != 0)))
+        if(!(int0_on | pcint0_on | ee_rdy_on | ana_comp_on | wdt_on | adc_on | (timers != 0) |
+             usi_start_on | usi_ovf_on))
             return;
 
         uint32_t pending = 0;
@@ -1106,6 +1115,9 @@ ARDENS_FORCEINLINE void atmega32u4_t::check_all_interrupts()
         request(t.tim1_compa_vect, (timers & t.ocf1a) != 0);
         request(t.tim1_ovf_vect, (timers & t.tov1) != 0);
         request(t.tim1_compb_vect, (timers & t.ocf1b) != 0);
+        // USI (2586Q Table 9-1, p. 48); the vectors are 0 on the ATtiny13A.
+        request(t.usi_start_vect, usi_start_on);
+        request(t.usi_ovf_vect, usi_ovf_on);
 
         auto serve = [&](uint8_t vector) {
             if(vector == t.int0_vect) return check_interrupt(vector, int0, gifr);
@@ -1135,6 +1147,13 @@ ARDENS_FORCEINLINE void atmega32u4_t::check_all_interrupts()
             if(vector == t.tim1_compa_vect) return check_interrupt(vector, t.ocf1a, tifr);
             if(vector == t.tim1_ovf_vect) return check_interrupt(vector, t.tov1, tifr);
             if(vector == t.tim1_compb_vect) return check_interrupt(vector, t.ocf1b, tifr);
+            // USISIF and USIOIF are cleared only by writing one (2586Q
+            // 15.5.3, p. 115-116), not by the vector.
+            if(vector == t.usi_start_vect || vector == t.usi_ovf_vect)
+            {
+                uint8_t dummy = 1;
+                return check_interrupt(vector, 1, dummy);
+            }
             // Every requested vector is one of the sources above; a vector
             // added to the requests needs its own case here.
             assert(false);

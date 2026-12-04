@@ -1102,6 +1102,15 @@ ARDENS_FORCEINLINE static void write_io_bit(atmega32u4_t& cpu, avr_instr_t i, bo
             cpu.st_ior<merged>(i.dst, set ? i.src : 0);
             return;
         }
+        // ATtiny85 USISR and USICR: the addressed bit only, so SBI leaves the
+        // other write-one-to-clear flags and the USICLK select alone (2586Q
+        // register summary note 3, p. 201).
+        if(cpu.is_tiny85() && (data_addr == cpu.tiny().usisr || data_addr == cpu.tiny().usicr))
+        {
+            if(!merged) cpu.just_written = data_addr;
+            cpu.st_tiny85_usi(data_addr, set ? i.src : 0, i.src);
+            return;
+        }
         uint8_t x = cpu.ld_ior<merged>(i.dst);
         cpu.st_ior<merged>(i.dst, set ? x | i.src : x & ~i.src);
         return;

@@ -443,10 +443,14 @@ struct Avr {
             bool high = false;
             // The ATtiny85 RESET input has its digital input off (2586Q
             // 10.3.1), so PINB5 reads zero there.
+            const int open_drain = cpu.is_tiny85() ? cpu.tiny85_usi_open_drain(gpio) : -1;
             if(reset_pin) high = t.reset_pin_in_pinb && inputs[gpio] != 0;
+            // USI two-wire SDA and SCL: pulled low, or released without a
+            // pull-up to the level of the bus (2586Q Table 10-5).
+            else if(open_drain >= 0) high = !open_drain && inputs[gpio] == 1;
             else if(ddr & mask) {
-                // PINB reads the physical compare output, PWM or not.
-                const int level = tiny_compare_level(gpio);
+                // PINB reads the physical alternate output, PWM or not.
+                const int level = tiny_output_level(gpio);
                 high = level >= 0 ? level != 0 : (port & mask) != 0;
             }
             else if(inputs[gpio] == 1) high = true;
@@ -689,12 +693,29 @@ struct Avr {
         }
         return level;
     }
+    // The alternate output level on tiny port B pin `gpio`, -1 when none: the
+    // compare outputs and, in ATtiny85 USI three-wire mode, DO on PB1 (PVOV =
+    // OC0B + OC1A + DO, 2586Q Table 10-5).
+    int tiny_output_level(unsigned gpio) const {
+        int level = tiny_compare_level(gpio);
+        if(cpu.is_tiny85()) {
+            const int usi = cpu.tiny85_usi_output(gpio);
+            if(usi >= 0 && level != 1) level = usi;
+        }
+        return level;
+    }
     uint32_t drive(unsigned gpio) const {
         if(cpu.is_tiny()) {
             if(gpio >= 6) return 0;
             const tiny_regs_t& t = cpu.tiny();
             const uint8_t mask = uint8_t(1u << gpio);
             if(gpio == 5 && !cpu.RSTDISBL()) return 3; // RESET input has a pull-up.
+            // USI two-wire mode: SDA and SCL only pull low or are released,
+            // with the pull-ups off (2586Q Table 15-1, Table 10-5).
+            if(cpu.is_tiny85()) {
+                const int open_drain = cpu.tiny85_usi_open_drain(gpio);
+                if(open_drain >= 0) return open_drain ? 1 : 0;
+            }
             if(cpu.data[t.ddrb] & mask) {
                 bool high = (cpu.data[t.portb] & mask) != 0;
                 // A periodic Timer1 output reaches the host through pwm();
@@ -703,7 +724,7 @@ struct Avr {
                 // PINB still reads the latch (refresh_tiny_inputs).
                 const bool timer1_pwm = cpu.is_tiny85() &&
                     cpu.tiny85_timer1_pwm(gpio).frequency != 0 && pwm(gpio).frequency != 0;
-                const int level = timer1_pwm ? -1 : tiny_compare_level(gpio);
+                const int level = timer1_pwm ? -1 : tiny_output_level(gpio);
                 if(level >= 0) high = level != 0;
                 return high ? 2 : 1;
             }
@@ -1265,6 +1286,14 @@ struct Avr {
         cpu.tiny85_comparator_update(analog_mv[t85::AIN0_INPUT],
             analog_mv[cpu.tiny85_comparator_negative()]);
     }
+    // ATtiny85 USI pad edges at the instruction boundary (absim_tiny85.hpp),
+    // after the inputs the host set since the last one. A change of the USI's
+    // own outputs (latch, SCL hold) is fed back to the pads once.
+    void refresh_tiny85_usi() {
+        if(!cpu.is_tiny85()) return;
+        for(unsigned pass = 0; pass < 2 && cpu.tiny85_usi_pads(cpu.tiny_pad_levels); ++pass)
+            refresh_tiny_inputs();
+    }
     void refresh_comparator() {
         if(cpu.sleep328p && cpu.sleep328p_mode != 0) return;
         auto& acsr = cpu.data[addr::ACSR];
@@ -1534,6 +1563,7 @@ struct Avr {
         const auto pwm_before = pwms();
         while(!halted && oscillator_cycles - start < budget) {
             refresh_tiny_inputs();
+            refresh_tiny85_usi();
             refresh_tiny85_comparator();
             const uint64_t previous = cpu.cycle_count;
             const uint32_t divider = cpu.clock_divider();
@@ -1547,6 +1577,7 @@ struct Avr {
             }
             if(pending != NONE || !cpu.advance_peripherals()) break;
             refresh_tiny_inputs();
+            refresh_tiny85_usi();
             refresh_tiny85_comparator();
             if(before != outputs() || pwm_before != pwms()) break;
         }

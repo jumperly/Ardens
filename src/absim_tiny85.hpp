@@ -43,6 +43,12 @@ constexpr unsigned AIN0_INPUT = 4, AIN1_INPUT = 5;
 constexpr int32_t BANDGAP_MV = 1100;
 // Three CPU clocks of trigger synchronization (17.5, p. 126).
 constexpr uint32_t TRIGGER_SYNC_CLOCKS = 3;
+// USICR (15.5.4, p. 116) and USISR (15.5.3, p. 115) bits; USCK/SCL is PB2, DI/SDA PB0 and DO PB1
+// (Table 10-5, p. 63).
+constexpr uint8_t USISIE = 0x80, USIOIE = 0x40, USIWM1 = 0x20, USIWM0 = 0x10, USIWM = 0x30,
+    USICS1 = 0x08, USICS0 = 0x04, USICLK = 0x02, USITC = 0x01, USISIF = 0x80, USIOIF = 0x40,
+    USIPF = 0x20, USIDC = 0x10, USICNT = 0x0f, USI_FLAGS = 0xe0, USI_SCL = 0x04, USI_SDA = 0x01;
+constexpr unsigned USI_SDA_GPIO = 0, USI_DO_GPIO = 1, USI_SCL_GPIO = 2;
 
 // Timer clocks from TCNT1 = c until it reads v. The counter counts up and
 // goes back to 0x00 after OCR1C (`top`) when `clears` (CTC1 or a PWM mode)
@@ -498,6 +504,245 @@ void atmega32u4_t::tiny85_comparator_update(int32_t ain0_mv, int32_t negative_mv
     if(before == high) return;
     const uint8_t mode = acsr & 3;
     if(mode == 0 || (mode == 2 && !high) || (mode == 3 && high)) acsr |= t85::ACI;
+}
+
+// USI (15) at pin level. The board adapter reports the pads at every
+// instruction boundary (tiny85_usi_pads) and takes the pin overrides of
+// Table 10-5 from tiny85_usi_output and tiny85_usi_open_drain. Model
+// readings of the datasheet are in the facts file, section 12.1.
+
+void atmega32u4_t::tiny85_usi_reset()
+{
+    tiny85_usi = {};
+}
+
+// PRUSI stops the module's clock (7.5.2, p. 38): no strobe, edge, Timer0
+// clock or start condition changes it.
+bool atmega32u4_t::tiny85_usi_stopped() const
+{
+    const tiny_regs_t& t = tiny();
+    return (data[t.prr] & t.prusi) != 0;
+}
+
+// USI_SCL_HOLD of Table 10-5: the start detector hold, and in mode 11 a set
+// USIOIF (Table 15-1, p. 117).
+bool atmega32u4_t::tiny85_usi_scl_hold() const
+{
+    const tiny_regs_t& t = tiny();
+    return tiny85_usi.start_hold ||
+        ((data[t.usicr] & t85::USIWM) == t85::USIWM && (data[t.usisr] & t85::USIOIF));
+}
+
+// USISR as read: USIDC is one when USIDR bit 7 differs from the SDA pad
+// (p. 116).
+uint8_t atmega32u4_t::tiny85_usi_status() const
+{
+    const tiny_regs_t& t = tiny();
+    const bool msb = (data[t.usidr] & 0x80) != 0;
+    const bool sda = (tiny_pad_levels & t85::USI_SDA) != 0;
+    return uint8_t(data[t.usisr] | (msb != sda ? t85::USIDC : 0));
+}
+
+// The output latch is transparent with an internal clock, and with an
+// external one in the first half of the serial clock cycle: USCK/SCL low in
+// mode 0, high in mode 1 (p. 110, 115). While open it follows USIDR bit 7.
+void atmega32u4_t::tiny85_usi_latch()
+{
+    if(tiny85_usi_stopped()) return;
+    const tiny_regs_t& t = tiny();
+    const uint8_t usicr = data[t.usicr];
+    const bool scl = (tiny85_usi.pads & t85::USI_SCL) != 0;
+    if(!(usicr & t85::USICS1) || scl == ((usicr & t85::USICS0) != 0))
+        tiny85_usi.latch = (data[t.usidr] & 0x80) != 0;
+}
+
+// One data clock: USIDR shifts left and takes the DI/SDA pad as the USI saw
+// it at the last instruction boundary, or at the clock edge being processed
+// (p. 115, 118).
+void atmega32u4_t::tiny85_usi_shift()
+{
+    const tiny_regs_t& t = tiny();
+    data[t.usidr] = uint8_t((data[t.usidr] << 1) | ((tiny85_usi.pads & t85::USI_SDA) ? 1 : 0));
+}
+
+// One counter clock. 15 to 0 sets USIOIF (p. 116) and completes a transfer:
+// USIBR gets USIDR (p. 115).
+void atmega32u4_t::tiny85_usi_count()
+{
+    const tiny_regs_t& t = tiny();
+    auto& usisr = data[t.usisr];
+    const uint8_t count = uint8_t((usisr + 1) & t85::USICNT);
+    usisr = uint8_t((usisr & ~t85::USICNT) | count);
+    if(count != 0) return;
+    usisr |= t85::USIOIF;
+    data[t.usibr] = data[t.usidr];
+}
+
+// USICR, USISR, USIDR and USIBR writes, false for the other registers.
+// `mask` holds the bits the write reaches: SBI and CBI write one bit, also on
+// these flag registers (register summary note 3, p. 201).
+bool atmega32u4_t::st_tiny85_usi(uint16_t ptr, uint8_t x, uint8_t mask)
+{
+    const tiny_regs_t& t = tiny();
+    auto& u = tiny85_usi;
+    if(ptr == t.usibr) return true; // Read-only (15.5.2, p. 115).
+    if(ptr == t.usidr)
+    {
+        data[ptr] = uint8_t((data[ptr] & ~mask) | (x & mask));
+        tiny85_usi_latch(); // An open latch passes a new MSB at once (p. 115).
+        return true;
+    }
+    if(ptr == t.usisr)
+    {
+        // Flags are write-one-to-clear, USIDC is read-only, USICNT is R/W.
+        // Clearing USISIF releases the start detector hold (p. 115-116).
+        auto& usisr = data[ptr];
+        const uint8_t clear = x & mask & t85::USI_FLAGS;
+        if(clear & t85::USISIF) u.start_hold = false;
+        const uint8_t count = mask & t85::USICNT;
+        usisr = uint8_t(((usisr & ~clear) & ~count) | (x & count));
+        return true;
+    }
+    if(ptr != t.usicr) return false;
+    // USICLK and USITC read zero (p. 118); USICLK is kept as the counter
+    // clock select of the external clock modes (Table 15-2).
+    constexpr uint8_t stored = uint8_t(~(t85::USICLK | t85::USITC));
+    data[ptr] = uint8_t((data[ptr] & ~(mask & stored)) | (x & mask & stored));
+    if(mask & t85::USICLK) u.usiclk = (x & t85::USICLK) != 0;
+    if(!tiny85_usi_stopped())
+    {
+        const uint8_t usicr = data[ptr];
+        const uint8_t strobe = x & mask;
+        // USITC toggles PORTB2 whatever DDRB2 (p. 118); the pad edge, if any,
+        // is an external clock edge at the next boundary. With USICS1 and
+        // USICLK it clocks the counter itself.
+        if(strobe & t85::USITC)
+        {
+            data[t.portb] ^= t85::USI_SCL;
+            if((usicr & t85::USICS1) && u.usiclk) tiny85_usi_count();
+        }
+        // USICLK with USICS = 00: a software clock of both, with the DI
+        // sampled before this instruction (Table 15-2; p. 118).
+        if((strobe & t85::USICLK) && !(usicr & (t85::USICS1 | t85::USICS0)))
+        {
+            tiny85_usi_shift();
+            tiny85_usi_count();
+        }
+    }
+    tiny85_usi_latch();
+    return true;
+}
+
+// One pad change of USCK/SCL or DI/SDA, from u.pads to `next`.
+void atmega32u4_t::tiny85_usi_edge(uint8_t next)
+{
+    const tiny_regs_t& t = tiny();
+    auto& u = tiny85_usi;
+    const uint8_t changed = uint8_t(u.pads ^ next);
+    u.pads = next;
+    const uint8_t usicr = data[t.usicr];
+    auto& usisr = data[t.usisr];
+    const bool two_wire = (usicr & t85::USIWM1) != 0;
+    const bool scl = (next & t85::USI_SCL) != 0;
+    if(changed & t85::USI_SDA)
+    {
+        // Start and stop conditions, two-wire mode only (15.3.5, p. 113;
+        // p. 116): SDA falling or rising while SCL is high.
+        if(two_wire && scl)
+            usisr |= (next & t85::USI_SDA) ? t85::USIPF : t85::USISIF;
+        return;
+    }
+    // The SCL fall after a start condition engages the hold (Figure 15-6).
+    if(two_wire && !scl && (usisr & t85::USISIF)) u.start_hold = true;
+    // The clock edge logic needs clkI/O: awake or in Idle (facts 12.1).
+    if(!(sleep328p && sleep328p_mode != 0))
+    {
+        // Any USCK edge sets USISIF in three-wire mode and with the outputs
+        // off (p. 115).
+        if(!two_wire) usisr |= t85::USISIF;
+        if(usicr & t85::USICS1)
+        {
+            // Data on the rising edge in mode 0, the falling one in mode 1;
+            // the counter on both edges unless USICLK selects USITC
+            // (Table 15-2, p. 118).
+            if(scl != ((usicr & t85::USICS0) != 0)) tiny85_usi_shift();
+            if(!u.usiclk) tiny85_usi_count();
+        }
+    }
+    tiny85_usi_latch();
+}
+
+// The pads (port B levels before the synchronizer) at an instruction
+// boundary. When SCL and SDA both changed since the last call, the SDA change
+// is taken while SCL is low: after an SCL fall, before an SCL rise (the SDA
+// delay of 15.3.5, p. 113; facts 12.1). True when the USI saw a change, so
+// its outputs may have changed.
+bool atmega32u4_t::tiny85_usi_pads(uint8_t pads)
+{
+    auto& u = tiny85_usi;
+    pads &= t85::USI_SCL | t85::USI_SDA;
+    if(!u.pads_valid || tiny85_usi_stopped())
+    {
+        u.pads = pads;
+        u.pads_valid = true;
+        return false;
+    }
+    const uint8_t changed = uint8_t(u.pads ^ pads);
+    if(!changed) return false;
+    if(changed == (t85::USI_SCL | t85::USI_SDA))
+    {
+        const uint8_t sda_first = uint8_t((u.pads & ~t85::USI_SDA) | (pads & t85::USI_SDA));
+        const uint8_t scl_first = uint8_t((u.pads & ~t85::USI_SCL) | (pads & t85::USI_SCL));
+        tiny85_usi_edge((pads & t85::USI_SCL) ? sda_first : scl_first);
+    }
+    tiny85_usi_edge(pads);
+    return true;
+}
+
+// Timer0 Compare Match as the USI clock (USICS = 01, Table 15-2), channel A
+// (facts 12.1): both USIDR and the counter.
+void atmega32u4_t::tiny85_usi_timer0_match()
+{
+    const tiny_regs_t& t = tiny();
+    if((data[t.usicr] & (t85::USICS1 | t85::USICS0)) != t85::USICS0 || tiny85_usi_stopped()) return;
+    tiny85_usi_shift();
+    tiny85_usi_count();
+    tiny85_usi_latch();
+}
+
+// DO on PB1 in three-wire mode (Table 10-5: PVOV = OC0B + OC1A + DO), -1
+// when the USI does not drive the pin's value.
+int atmega32u4_t::tiny85_usi_output(unsigned gpio) const
+{
+    const tiny_regs_t& t = tiny();
+    if(gpio != t85::USI_DO_GPIO || (data[t.usicr] & t85::USIWM) != t85::USIWM0) return -1;
+    return tiny85_usi.latch ? 1 : 0;
+}
+
+// SDA (PB0) and SCL (PB2) in two-wire mode: 1 when the pin is pulled low, 0
+// when it is released, without a pull-up (Table 10-5: DDOV = (NOT SDA + NOT
+// PORTB0) x DDB0 and (USI_SCL_HOLD + NOT PORTB2) x DDB2, PVOV = 0, PUOV =
+// 0); -1 when the USI does not own the pin.
+int atmega32u4_t::tiny85_usi_open_drain(unsigned gpio) const
+{
+    const tiny_regs_t& t = tiny();
+    if(!(data[t.usicr] & t85::USIWM1)) return -1;
+    const uint8_t ddr = data[t.ddrb], port = data[t.portb];
+    if(gpio == t85::USI_SDA_GPIO)
+        return (ddr & t85::USI_SDA) && (!tiny85_usi.latch || !(port & t85::USI_SDA)) ? 1 : 0;
+    if(gpio == t85::USI_SCL_GPIO)
+        return (ddr & t85::USI_SCL) && (tiny85_usi_scl_hold() || !(port & t85::USI_SCL)) ? 1 : 0;
+    return -1;
+}
+
+// USI_START (USISIE and USISIF) or USI_OVF (USIOIE and USIOIF) requested
+// (p. 115-117).
+bool atmega32u4_t::tiny85_usi_requests(bool overflow) const
+{
+    const tiny_regs_t& t = tiny();
+    const uint8_t usicr = data[t.usicr], usisr = data[t.usisr];
+    return overflow ? (usicr & t85::USIOIE) && (usisr & t85::USIOIF) :
+        (usicr & t85::USISIE) && (usisr & t85::USISIF);
 }
 
 }
