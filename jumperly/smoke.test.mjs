@@ -1106,6 +1106,33 @@ test('ATtiny85 reads fuse and lock bytes through RFLB', async () => {
   });
 });
 
+test('ATtiny85 reads the device signature imprint table through RSIG', async () => {
+  // 2586Q 19.6.3 (p. 144): Z holds the table index, RSIG | SPMEN goes to SPMCSR, then LPM within three
+  // clock cycles (RSIG, 19.9.1, p. 145). Table 20-6 (p. 149): index 0, 2 and 4 are the signature bytes
+  // 0x1E 0x93 0x0B (Table 20-7, p. 150), index 1 the 8 MHz calibration byte that reset loads into
+  // OSCCAL (20.3.2, p. 150; 0x67 in the model, facts 12.1). The bits clear after the LPM as with RFLB
+  // (19.6.1, p. 143), and LPM reads the flash again. Index 3 (the 6.4 MHz calibration byte) has no
+  // value in the model and reads the flash byte, a limit (facts 12.1): 0xE0, the high byte of word 1.
+  const read = (z, d) => [ldi(30, z), ldi(16, 0x21), out(T85.SPMCSR, 16), lpm(d)];
+  await withTiny85([
+    ldi(31, 0),
+    ...read(0, 17), ...read(1, 18), ...read(4, 20),
+    ldi(30, 2), ldi(16, 0x21), out(T85.SPMCSR, 16), inp(24, T85.SPMCSR), lpm(19),
+    inp(21, T85.SPMCSR), inp(22, T85.OSCCAL), ...read(3, 25),
+    ldi(30, 0), lpm(23),
+    LOOP,
+  ], (e, a) => {
+    settle(e, a);
+    assert.deepEqual([17, 18, 19, 20].map((r) => e.avr_data_read(a, r)), [0x1e, 0x67, 0x93, 0x0b]);
+    assert.equal(e.avr_data_read(a, 24), 0x21);
+    assert.equal(e.avr_data_read(a, 21), 0);
+    assert.equal(e.avr_data_read(a, 22), 0x67);
+    assert.equal(e.avr_data_read(a, 25), 0xe0);
+    assert.equal(e.avr_data_read(a, 23), 0xf0); // Low byte of LDI r31,0 (0xe0f0) at flash 0.
+    assert.equal(e.avr_data_read(a, T85.SPMCSR + 0x20), 0);
+  });
+});
+
 test('ATtiny85 SPM has no effect with the factory SELFPRGEN fuse', async () => {
   // 2586Q 19 (p. 141): SPM is disabled until SELFPRGEN, extended fuse bit 0 (Table 20-3, p. 148),
   // is programmed; the factory extended fuse leaves it unprogrammed.
@@ -1546,14 +1573,50 @@ test('ATtiny85 watchdog is independent of CLKPR', async () => {
         assert.ok(Math.abs(period - 128000) <= divider, `CLKPS ${clkpr}: ${periods}`);
     });
   }
-  // WDP3 needs the timed sequence with WDCE (8.5.2, p. 46): WDCE | WDE, then WDIE | WDP3 within four
-  // clocks. WDP = 1000 is 512K cycles (Table 8-3, p. 46), 32768000 source cycles.
+  // The timed sequence (8.4.1.1, p. 43), WDCE | WDE, then WDIE | WDP3 within four clocks, selects WDP =
+  // 1000: 512K cycles (Table 8-3, p. 46), 32768000 source cycles.
   await withTiny85(wdtProgram(8, [0x18, 0x60]), (e, a) => {
     const periods = togglePeriods(e, a, 1);
     assert.equal(e.avr_data_read(a, T85.WDTCR + 0x20), 0x60);
     assert.equal(periods.length, 1);
     assert.ok(Math.abs(periods[0] - 32768000) <= 256, `${periods}`);
   });
+});
+
+test('ATtiny85 watchdog time-out changes by any write; clearing WDE needs WDCE', async () => {
+  // WDTON unprogrammed (the factory high fuse, Table 20-4, p. 148) is safety level 1: "How to Change
+  // Time-out: No limitations" (Table 8-1, p. 43), and 8.4.1.1 (p. 43) asks for the timed sequence only
+  // to disable the watchdog. The WDCE description (8.5.2, p. 46) also asks for it to change WDP; the
+  // model follows Table 8-1 (facts 3.3 and 12.1). WDIE | WDP2 | WDP1 in one write, and the same after
+  // WDCE | WDE, select WDP = 0110: 128K cycles, 1.0 s (Table 8-3, p. 46), 8192000 source cycles.
+  for (const wdtcr of [[0x46], [0x18, 0x46]]) {
+    await withTiny85(wdtProgram(8, wdtcr), (e, a) => {
+      const periods = togglePeriods(e, a, 1);
+      assert.equal(e.avr_data_read(a, T85.WDTCR + 0x20), 0x46, `${wdtcr}`);
+      assert.equal(periods.length, 1, `${wdtcr}`);
+      assert.ok(Math.abs(periods[0] - 8192000) <= 256, `${wdtcr}: ${periods}`);
+    });
+  }
+  // WDE is set by any write and cleared only by the timed sequence (8.4.1.1, p. 43; WDE, 8.5.2,
+  // p. 46). WDE, then WDIE | WDP2 | WDP1: WDP changes, WDE stays; with WDCE | WDE between them WDE clears.
+  for (const [wdtcr, value] of [[[0x08, 0x46], 0x4e], [[0x08, 0x18, 0x46], 0x46]]) {
+    await withTiny85(wdtProgram(8, wdtcr), (e, a) => {
+      settle(e, a);
+      assert.equal(e.avr_data_read(a, T85.WDTCR + 0x20), value, `${wdtcr}`);
+    });
+  }
+});
+
+test('ATtiny13A watchdog changes WDP only by the timed sequence', async () => {
+  // DS40002307A 8.4 (p. 45): "The sequence for clearing WDE and changing time-out configuration":
+  // WDCE | WDE, then WDE and WDP within four clock cycles; WDCE "must be set" to change the prescaler
+  // bits (8.5.2). WDTIE | WDP2 | WDP1 in one write keeps WDP = 0; after WDCE | WDE it takes.
+  for (const [writes, value] of [[[0x46], 0x40], [[0x18, 0x46], 0x46]]) {
+    await withTiny([...writes.flatMap((v) => [ldi(16, v), out(T13.WDTCR, 16)]), LOOP], (e, a) => {
+      settle(e, a);
+      assert.equal(e.avr_data_read(a, T13.WDTCR + 0x20), value, `${writes}`);
+    });
+  }
 });
 
 test('ATtiny85 watchdog safety reset with interrupts globally disabled', async () => {
@@ -1889,16 +1952,20 @@ test('ATtiny85 Timer1 PSR1 resets the prescaler and leaves TCNT1; TSM does not h
   });
 });
 
-test('ATtiny85 PLLCSR: PLOCK with PLLE, PCKE only after PLLE, LSM; DTPS1, DT1A and DT1B', async () => {
+test('ATtiny85 PLLCSR: PLOCK with PLLE, PCKE with or after PLLE, LSM; DTPS1, DT1A and DT1B', async () => {
   // PCKE "can be set only if PLLE bit is set" and "only, if the PLL has been enabled earlier"; bits
-  // 6:3 read zero (12.3.9, p. 94). PLOCK comes with PLLE (spec Р10). DTPS1 keeps bits 1:0 (14.1.1,
-  // p. 106); DT1A and DT1B are 8-bit R/W (14.1.2-14.1.3, p. 107).
-  const writes = [0xff, 0x00, T1.PCKE, T1.PLLE, T1.PCKE | T1.PLLE, T1.LSM | T1.PCKE | T1.PLLE];
+  // 6:3 read zero (12.3.9, p. 94). The model also takes PCKE from the write that sets PLLE (the
+  // one-line PCKE | PLLE of published sketches; facts 12.1), and refuses it while PLLE is zero both
+  // in the register and in the written value. PLOCK comes with PLLE (spec decision 10). DTPS1 keeps
+  // bits 1:0 (14.1.1, p. 106); DT1A and DT1B are 8-bit R/W (14.1.2-14.1.3, p. 107).
+  const writes = [0xff, 0x00, T1.PCKE, T1.PCKE | T1.PLLE, 0x00, T1.PLLE, T1.PCKE | T1.PLLE,
+    T1.LSM | T1.PCKE | T1.PLLE];
   await withTiny85([...writes.flatMap((value, i) => [...setIo(T85.PLLCSR, value), inp(1 + i, T85.PLLCSR)]),
     ...setIo(T85.DTPS1, 0xff), inp(10, T85.DTPS1), ...setIo(T85.DT1A, 0xa5), inp(11, T85.DT1A),
     ...setIo(T85.DT1B, 0x5a), inp(12, T85.DT1B), LOOP], (e, a) => {
     settle(e, a);
-    assert.deepEqual(writes.map((_, i) => e.avr_data_read(a, 1 + i)), [0x83, 0x00, 0x00, 0x03, 0x07, 0x87]);
+    assert.deepEqual(writes.map((_, i) => e.avr_data_read(a, 1 + i)),
+      [0x87, 0x00, 0x00, 0x07, 0x00, 0x03, 0x07, 0x87]);
     assert.deepEqual([10, 11, 12].map((r) => e.avr_data_read(a, r)), [0x03, 0xa5, 0x5a]);
   });
 });
@@ -1908,15 +1975,17 @@ test('ATtiny85 Timer1 counts the 64 MHz PCK with PCKE and 32 MHz with LSM, whate
   // 0001 counts it undivided; two TCNT1 reads two CPU clocks apart differ by 2 us x PCK at the 1 MHz
   // CPU clock, 0.25 us x PCK with CLKPR dividing by 1 (8 MHz, Table 6-15, p. 33). fPWM = PCK /
   // (OCR1C + 1) = 250 kHz at OCR1C = 255 (Table 12-3, p. 88), half that with LSM, whatever CLKPR.
-  for (const [lsm, clkpr, delta, freq] of [[0, undefined, 128, 250000], [T1.LSM, undefined, 64, 125000],
-    [0, 0, 16, 250000], [T1.LSM, 0, 8, 125000]]) {
+  // The last case writes PCKE | PLLE in one write, without PLLE first (facts 12.1).
+  for (const [lsm, clkpr, delta, freq, single] of [[0, undefined, 128, 250000],
+    [T1.LSM, undefined, 64, 125000], [0, 0, 16, 250000], [T1.LSM, 0, 8, 125000],
+    [0, undefined, 128, 250000, true]]) {
     await withTiny85([
       ...(clkpr === undefined ? [] : [ldi(16, 0x80), ldi(17, clkpr), out(T85.CLKPR, 16), out(T85.CLKPR, 17)]),
-      ...setIo(T85.PLLCSR, lsm | T1.PLLE), ...setIo(T85.PLLCSR, lsm | T1.PCKE | T1.PLLE),
+      ...(single ? [] : setIo(T85.PLLCSR, lsm | T1.PLLE)), ...setIo(T85.PLLCSR, lsm | T1.PCKE | T1.PLLE),
       ...setIo(T85.OCR1A, 128), ...setIo(T85.TCCR1, 1), inp(1, T85.TCNT1), NOP, inp(2, T85.TCNT1),
       ...setIo(T85.TCCR1, T1.PWM1A | T1.COM1A1 | 1), ...setIo(T85.DDRB, 0x02), LOOP], (e, a) => {
       runClocks(e, a, 2000);
-      const what = `LSM ${lsm >> 7}, CLKPR ${clkpr ?? 3}`;
+      const what = `LSM ${lsm >> 7}, CLKPR ${clkpr ?? 3}${single ? ', one write' : ''}`;
       assert.equal((e.avr_data_read(a, 2) - e.avr_data_read(a, 1)) & 0xff, delta, what);
       near(e.avr_pwm_freq(a, 1), freq, `${what}: frequency`);
       near(e.avr_pwm_duty(a, 1), 0.5, `${what}: duty`);
@@ -1924,7 +1993,7 @@ test('ATtiny85 Timer1 counts the 64 MHz PCK with PCKE and 32 MHz with LSM, whate
   }
 });
 
-// The clock choice (spec Р17): the low fuse ATTinyCore 1.5.2's "Burn Bootloader" writes for its
+// The clock choice (spec decision 17): the low fuse ATTinyCore 1.5.2's "Burn Bootloader" writes for its
 // clock menu (boards.txt:345-352, 377-380): 0x62 for 1 MHz (the factory value, Table 20-5, p. 149),
 // 0xE2 for 8 MHz, 0xF1 for 16 MHz from the PLL. Fuse bits by Table 20-5: CKDIV8 bit 7, CKOUT 6,
 // SUT1:0 5:4, CKSEL3:0 3:0, a programmed bit is zero.
@@ -1994,7 +2063,7 @@ test('ATtiny85 low fuse 0xF1: the CPU runs from the PLL at 16 MHz; PLLE reads on
   // 64 MHz PLL divided by four, 16 MHz (6.2.2, Table 6-4, p. 26); CLKPS resets to 0000 (6.5.2). With
   // the PLL as the system clock PLLE "is always 1" and LSM "can not be set" (12.3.9, p. 94; 6.1.5,
   // p. 24); PCKE sets without a PLLE write, the PLL having been enabled earlier, and PLOCK comes with
-  // PLLE (spec Р10). PCK stays 64 MHz (6.1.5): CS1 = 0001 on PCK counts 64 / 16 = 4 per CPU clock, so
+  // PLLE (spec decision 10). PCK stays 64 MHz (6.1.5): CS1 = 0001 on PCK counts 64 / 16 = 4 per CPU clock, so
   // two TCNT1 reads two clocks apart differ by 8, and fPWM = PCK / (OCR1C + 1) = 250 kHz at OCR1C =
   // 255 (12.2.2, p. 87; Table 12-3, p. 88).
   await withTiny85([
@@ -2034,7 +2103,7 @@ test('ATtiny85 low fuse 0xF1: the CPU runs from the PLL at 16 MHz; PLLE reads on
 
 test('ATtiny85 low fuse 0xF1: OSCCAL reads back but does not move the 16 MHz clock or PCK in the model', async () => {
   // On the chip the PLL locks to the RC oscillator, so OSCCAL shifts the system clock and PCK alike
-  // (6.1.5, p. 24); the model keeps 16 MHz and 64 MHz exact whatever OSCCAL (facts 12.1, spec Р26).
+  // (6.1.5, p. 24); the model keeps 16 MHz and 64 MHz exact whatever OSCCAL (facts 12.1, spec decision 26).
   // CAL7:0 read back as written (6.5.1, p. 31). CS1 = 0001 on PCK: 4 counts a CPU clock, 8 between
   // two reads two clocks apart, at OSCCAL 0xFF and 0x00 alike.
   await withTiny85([
@@ -2068,7 +2137,7 @@ test('ATtiny85 Timer1 on PCK keeps the PCK rate when CLKPR changes while it runs
   // four clocks run at the old rate - IN, LDI, LDI and the OUT that sets CLKPCE - and the clock of the
   // OUT that writes CLKPS lasts between the new and the old period. That range is derived from 6.3.1
   // (p. 30), not datasheet text: it only gives the switching time T1 + T2 to T1 + 2 x T2 for two
-  // edges. The model counts that clock at the new rate (facts 12.1, "Два домена тактов"); its error
+  // edges. The model counts that clock at the new rate (facts 12.1, the "two clock domains" row); its error
   // at such a switch can exceed one instruction.
   const cases = [
     // Factory 0x62: 8 MHz RC / 8 = 1 MHz, 64 PCK a clock; CLKPS = 0000: 8 MHz, 8 PCK a clock.
@@ -2104,7 +2173,7 @@ test('ATtiny85 dead time shortens each arm by DT1xH or DT1xL prescaled Timer1 cl
   // and that of the inverted OC1x by DT1xL clocks of the dead time prescaler, which divides the
   // Timer1 clock (PCK or CK) by 1, 2, 4 or 8 (DTPS1, Table 14-1, p. 106). DT1A and DT1B: bits 7:4 for
   // OC1x, bits 3:0 for the inverted OC1x (14.1.2-14.1.3, p. 107). The duty of each arm is its high
-  // time over the period (spec Р9). OCR1C = 99, OCR1x = 50 (COM1x = 01, Table 12-1).
+  // time over the period (spec decision 9). OCR1C = 99, OCR1x = 50 (COM1x = 01, Table 12-1).
   const cases = [
     // CS1 = 0001 (CK), DTPS1 = 01 (2x), DT1A = 0x52: 50 - 10 and 50 - 4 of 100 clocks.
     { cs: 1, dtps: 1, dt: 0x52, b: false, f: 10000, duty: [0.40, 0.46] },

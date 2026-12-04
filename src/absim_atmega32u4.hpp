@@ -124,8 +124,14 @@ void atmega32u4_t::st_handle_wdtcsr(
         cpu.update_watchdog();
         uint8_t old = cpu.data[ptr];
         // Only clearing WDE and changing WDP need the timed sequence: WDE
-        // and WDIE may be set by any write (7810D 10.9.2, 8126 8.4).
-        uint8_t v = (old & 0x2f) | (x & 0x48) | (old & ~x & 0x80);
+        // and WDIE may be set by any write (7810D 10.9.2, 8126 8.4). The
+        // ATtiny85 at safety level 1 (WDTON unprogrammed) takes WDP3:0 from
+        // any write: "How to Change Time-out: No limitations" (2586Q Table
+        // 8-1, p. 43), although its WDCE text (8.5.2, p. 46) asks for the
+        // sequence; the choice is recorded in the facts file, section 12.1.
+        const uint8_t wdp_free = cpu.is_tiny85() && !cpu.WDTON() ? 0x27 : 0;
+        uint8_t v = (old & 0x2f & ~wdp_free) | (x & (0x48 | wdp_free)) |
+            (old & ~x & 0x80);
         if((x & 0x18) == 0x18)
         {
             cpu.watchdog_unlock_until = cpu.cycle_count + 4;
@@ -296,11 +302,14 @@ void atmega32u4_t::st_handle_spmcsr(
     {
         // The tiny SPMCSR has RFLB/PGWRT/PGERS/SPMEN at bits 3..0 (the
         // ATtiny13A calls SPMEN SELFPRGEN; the ATtiny85 adds CTPB and RSIG).
-        // Only fuse/lock-byte reads are modelled; flash self-programming and
-        // signature row reads are deliberately left unsupported.
+        // Only fuse/lock-byte reads (RFLB) and the ATtiny85 signature imprint
+        // table read (RSIG, 2586Q 19.6.3, p. 144) are modelled; flash
+        // self-programming is deliberately left unsupported. The ATtiny13A
+        // mask has no RSIG bit, so 0x21 never matches there.
         if(cpu.tiny_eeprom_write_pending) return;
         const uint8_t mask = cpu.tiny().spmcsr_mask;
-        cpu.spm_op = (x & mask) == 0x09 ? cpu.SPM_OP_BLB_SET : cpu.SPM_OP_NONE;
+        cpu.spm_op = (x & mask) == 0x09 ? cpu.SPM_OP_BLB_SET :
+            (x & mask) == 0x21 ? cpu.SPM_OP_SIG_READ : cpu.SPM_OP_NONE;
         cpu.spm_busy = cpu.spm_op != cpu.SPM_OP_NONE;
         cpu.spm_en_cycles = cpu.spm_busy ? 4 : 0;
         cpu.data[ptr] = cpu.spm_busy ? (x & mask) : 0;

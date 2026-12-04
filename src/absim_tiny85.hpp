@@ -10,8 +10,8 @@ namespace absim
 // the ATtiny13A code and read the chip's layout from tiny(); the ADC
 // conversion engine is shared too, with the ATtiny85 parts here.
 //
-// Registers of blocks not written yet are plain storage: valid data
-// addresses in data_address_valid() with no behaviour.
+// Registers without behaviour of their own (GPIOR0-GPIOR2, DWDR) are plain
+// storage: valid data addresses in data_address_valid().
 
 namespace t85
 {
@@ -70,7 +70,7 @@ void atmega32u4_t::tiny85_timer1_reset()
 {
     // OCR1C resets to 0xFF (12.3.6, p. 92), the other Timer1 registers to
     // zero. With the PLL as the system clock (CKSEL = 0001, Table 6-1) PLLE
-    // always reads one (12.3.9, p. 94); PLOCK follows it (spec Р10).
+    // always reads one (12.3.9, p. 94); PLOCK follows it (spec decision 10).
     data[t85::OCR1C] = 0xff;
     data[t85::PLLCSR] = tiny85_pll_clock() ? t85::PLLE | t85::PLOCK : 0;
     tiny85_t1 = {};
@@ -92,7 +92,7 @@ void atmega32u4_t::tiny85_timer1_reset()
 // loses PCK clocks. The synchronization registers between the domains (Figure
 // 12-2, p. 84; 12.3.3, p. 91) delay TCNT1, the flags and written values by
 // one or two clocks; that delay is not modelled, and neither is the PLL lock
-// time: PLOCK comes with PLLE (spec Р10).
+// time: PLOCK comes with PLLE (spec decision 10).
 void atmega32u4_t::tiny85_timer1_update()
 {
     auto& s = tiny85_t1;
@@ -218,10 +218,13 @@ bool atmega32u4_t::st_tiny85_timer1(uint16_t ptr, uint8_t x)
         // 12.3.9 (p. 94): PCKE "can be set only if PLLE bit is set" and "if
         // the PLL has been enabled earlier"; with the PLL as the system clock
         // PLLE always reads one and LSM cannot be set; bits 6:3 read zero.
-        // PLOCK comes with PLLE (spec Р10).
+        // PLOCK comes with PLLE (spec decision 10). The model also takes
+        // PCKE from the write that sets PLLE, the one-line PCKE | PLLE of
+        // published sketches (a model reading, facts section 12.1); PCKE
+        // with PLLE zero in the register and in the value is refused.
         const bool pll_clock = tiny85_pll_clock();
         const bool plle = (x & t85::PLLE) || pll_clock;
-        const bool pcke = (x & t85::PCKE) && (data[ptr] & t85::PLLE);
+        const bool pcke = (x & t85::PCKE) && ((data[ptr] | x) & t85::PLLE);
         const bool lsm = (x & t85::LSM) && !pll_clock;
         data[ptr] = uint8_t((lsm ? t85::LSM : 0) | (pcke ? t85::PCKE : 0) |
             (plle ? t85::PLLE | t85::PLOCK : 0));
@@ -305,7 +308,7 @@ int atmega32u4_t::tiny85_timer1_output(unsigned gpio) const
 // p. 105-107) delays the rise of OC1x by DT1xH and of its inverse by DT1xL
 // clocks of the dead time prescaler, which divides the Timer1 clock ahead of
 // CS1 (CK or PCK) by 1, 2, 4 or 8: each arm's duty is shorter by its delay,
-// not below zero (spec Р9).
+// not below zero (spec decision 9).
 atmega32u4_t::tiny85_pwm_t atmega32u4_t::tiny85_timer1_pwm(unsigned gpio) const
 {
     if(tiny85_timer1_output(gpio) < 0) return {};
@@ -347,7 +350,7 @@ atmega32u4_t::tiny85_pwm_t atmega32u4_t::tiny85_timer1_pwm(unsigned gpio) const
 // end, ADCL lock) is the shared tiny one in absim_atmega32u4.hpp, with the
 // ATtiny85 timing; the code of a conversion comes from the host, asked at
 // the sample (jumperly gate, tiny85_adc_request_*), which owns the voltages,
-// references and result formulas (spec Р6-Р8). Model readings of the
+// references and result formulas (spec decisions 6-8). Model readings of the
 // datasheet are in the facts file, section 12.1.
 
 void atmega32u4_t::tiny85_analog_reset()

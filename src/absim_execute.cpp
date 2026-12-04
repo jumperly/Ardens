@@ -628,6 +628,23 @@ uint32_t instr_lpm(atmega32u4_t& cpu, avr_instr_t i)
                 break;
             }
         }
+        else if(cpu.spm_op == cpu.SPM_OP_SIG_READ && cpu.is_tiny())
+        {
+            // ATtiny85 device signature imprint table (2586Q Table 20-6,
+            // p. 149): signature bytes at 0, 2 and 4, the 8 MHz calibration
+            // byte that reset loads into OSCCAL at 1 (20.3.2, p. 150). The
+            // 6.4 MHz byte at 3 and the reserved bytes are not modelled and
+            // read the flash, as a plain LPM.
+            switch(z)
+            {
+            case 0x0000: res = cpu.tiny().signature[0]; break;
+            case 0x0001: res = cpu.tiny().osccal_reset; break;
+            case 0x0002: res = cpu.tiny().signature[1]; break;
+            case 0x0004: res = cpu.tiny().signature[2]; break;
+            default:
+                break;
+            }
+        }
         else if(cpu.spm_op == cpu.SPM_OP_SIG_READ)
         {
             switch(z)
@@ -642,7 +659,10 @@ uint32_t instr_lpm(atmega32u4_t& cpu, avr_instr_t i)
         }
     }
     cpu.gpr(i.dst) = res;
-    if(cpu.is_tiny() && cpu.spm_op == cpu.SPM_OP_BLB_SET && cpu.spm_en_cycles)
+    // RFLB and SELFPRGEN clear after the LPM (2586Q 19.6.1, p. 143); RSIG
+    // and SPMEN are taken to clear the same way.
+    if(cpu.is_tiny() && (cpu.spm_op == cpu.SPM_OP_BLB_SET ||
+        cpu.spm_op == cpu.SPM_OP_SIG_READ) && cpu.spm_en_cycles)
     {
         cpu.spm_op = cpu.SPM_OP_NONE;
         cpu.spm_en_cycles = 0;
