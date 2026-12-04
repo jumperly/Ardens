@@ -441,9 +441,9 @@ struct Avr {
             // 10.3.1), so PINB5 reads zero there.
             if(reset_pin) high = t.reset_pin_in_pinb && inputs[gpio] != 0;
             else if(ddr & mask) {
-                high = (port & mask) != 0;
-                if(gpio == 0 && ((cpu.data[t.tccr0a] >> 6) & 3)) high = cpu.timer0.ocA;
-                if(gpio == 1 && ((cpu.data[t.tccr0a] >> 4) & 3)) high = cpu.timer0.ocB;
+                // PINB reads the physical compare output, PWM or not.
+                const int level = tiny_compare_level(gpio);
+                high = level >= 0 ? level != 0 : (port & mask) != 0;
             }
             else if(inputs[gpio] == 1) high = true;
             else if(inputs[gpio] == 0) high = false;
@@ -669,6 +669,22 @@ struct Avr {
             (gpio == (cpu.is_2560() ? 21u : cpu.is_328p() ? 19u : 3u) ||
              gpio == (cpu.is_2560() ? 20u : cpu.is_328p() ? 18u : 2u));
     }
+    // The compare output level on tiny port B pin `gpio`, -1 when no timer
+    // drives it: Timer0's OC0A on PB0 and OC0B on PB1 when COM0x is set
+    // and, on the ATtiny85, Timer1's OC1A (PB1), OC1B (PB4) and their
+    // inverses (PB0, PB3). Two sources on one pin give their OR, the port
+    // override value of 2586Q Tables 10-4 and 10-5 (p. 63).
+    int tiny_compare_level(unsigned gpio) const {
+        const tiny_regs_t& t = cpu.tiny();
+        int level = -1;
+        if(gpio == 0 && ((cpu.data[t.tccr0a] >> 6) & 3)) level = cpu.timer0.ocA;
+        if(gpio == 1 && ((cpu.data[t.tccr0a] >> 4) & 3)) level = cpu.timer0.ocB;
+        if(cpu.is_tiny85()) {
+            const int timer1 = cpu.tiny85_timer1_output(gpio);
+            if(timer1 >= 0 && level != 1) level = timer1;
+        }
+        return level;
+    }
     uint32_t drive(unsigned gpio) const {
         if(cpu.is_tiny()) {
             if(gpio >= 6) return 0;
@@ -677,8 +693,14 @@ struct Avr {
             if(gpio == 5 && !cpu.RSTDISBL()) return 3; // RESET input has a pull-up.
             if(cpu.data[t.ddrb] & mask) {
                 bool high = (cpu.data[t.portb] & mask) != 0;
-                if(gpio == 0 && ((cpu.data[t.tccr0a] >> 6) & 3)) high = cpu.timer0.ocA;
-                if(gpio == 1 && ((cpu.data[t.tccr0a] >> 4) & 3)) high = cpu.timer0.ocB;
+                // A periodic Timer1 output reaches the host through pwm();
+                // drive() keeps PORT then, as refresh_inputs() does on the
+                // ATmega chips, so that each latch edge is not a GPIO event.
+                // PINB still reads the latch (refresh_tiny_inputs).
+                const bool timer1_pwm = cpu.is_tiny85() &&
+                    cpu.tiny85_timer1_pwm(gpio).frequency != 0 && pwm(gpio).frequency != 0;
+                const int level = timer1_pwm ? -1 : tiny_compare_level(gpio);
+                if(level >= 0) high = level != 0;
                 return high ? 2 : 1;
             }
             return (!(cpu.data[t.mcucr] & 0x40) && (cpu.data[t.portb] & mask)) ? 3 : 0;
@@ -1121,28 +1143,52 @@ struct Avr {
         }
         return {clock / (divider * period), duty};
     }
+    // Timer0's PWM on tiny PB0 (OC0A) or PB1 (OC0B).
+    Pwm tiny_timer0_pwm(unsigned gpio) const {
+        const tiny_regs_t& t = cpu.tiny();
+        if(gpio > 1) return {};
+        const uint8_t tccra = cpu.data[t.tccr0a];
+        const uint8_t tccrb = cpu.data[t.tccr0b];
+        const uint8_t wgm = uint8_t((tccra & 3) | ((tccrb >> 1) & 4));
+        const uint8_t com = (tccra >> (gpio == 0 ? 6 : 4)) & 3;
+        const uint32_t divider = cpu.timer0.divider;
+        const uint32_t top = cpu.timer0.top;
+        if(!divider) return {};
+        const double clock = double(cpu.source_clock_hz()) / cpu.clock_divider();
+        const bool fast = wgm == 3 || wgm == 7;
+        const bool phase = wgm == 1 || wgm == 5;
+        if(com == 1 && gpio == 0 && (wgm == 0 || wgm == 2 || wgm == 7))
+            return {clock / (2.0 * divider * (fast ? top + 1.0 : phase ? 2.0 * top : top + 1.0)), 0.5};
+        if(com < 2 || (!fast && !phase)) return {};
+        // The compare values in use: PWM modes double buffer OCR0x.
+        const double compare = gpio == 0 ? cpu.timer0.ocrNa : cpu.timer0.ocrNb;
+        const double duty = phase ? compare / top : (compare + 1.0) / (top + 1.0);
+        return {clock / (divider * (phase ? 2.0 * top : top + 1.0)),
+            std::clamp(com == 3 ? 1.0 - duty : duty, 0.0, 1.0)};
+    }
     Pwm pwm(unsigned gpio) const {
         if(cpu.is_tiny()) {
             const tiny_regs_t& t = cpu.tiny();
-            if(gpio > 1 || !(cpu.data[t.ddrb] & (1u << gpio))) return {};
-            const uint8_t tccra = cpu.data[t.tccr0a];
-            const uint8_t tccrb = cpu.data[t.tccr0b];
-            const uint8_t wgm = uint8_t((tccra & 3) | ((tccrb >> 1) & 4));
-            const uint8_t com = (tccra >> (gpio == 0 ? 6 : 4)) & 3;
-            const uint32_t divider = cpu.timer0.divider;
-            const uint32_t top = cpu.timer0.top;
-            if(!divider) return {};
-            const double clock = double(cpu.source_clock_hz()) / cpu.clock_divider();
-            const bool fast = wgm == 3 || wgm == 7;
-            const bool phase = wgm == 1 || wgm == 5;
-            if(com == 1 && gpio == 0 && (wgm == 0 || wgm == 2 || wgm == 7))
-                return {clock / (2.0 * divider * (fast ? top + 1.0 : phase ? 2.0 * top : top + 1.0)), 0.5};
-            if(com < 2 || (!fast && !phase)) return {};
-            // The compare values in use: PWM modes double buffer OCR0x.
-            const double compare = gpio == 0 ? cpu.timer0.ocrNa : cpu.timer0.ocrNb;
-            const double duty = phase ? compare / top : (compare + 1.0) / (top + 1.0);
-            return {clock / (divider * (phase ? 2.0 * top : top + 1.0)),
-                std::clamp(com == 3 ? 1.0 - duty : duty, 0.0, 1.0)};
+            if(gpio >= 6 || !(cpu.data[t.ddrb] & (1u << gpio))) return {};
+            const Pwm timer0 = tiny_timer0_pwm(gpio);
+            if(!cpu.is_tiny85()) return timer0;
+            const int level1 = cpu.tiny85_timer1_output(gpio);
+            if(level1 < 0) return timer0;
+            const auto p1 = cpu.tiny85_timer1_pwm(gpio);
+            const Pwm timer1{p1.frequency, p1.duty};
+            const uint8_t com0 = gpio == 0 ? (cpu.data[t.tccr0a] >> 6) & 3 :
+                gpio == 1 ? (cpu.data[t.tccr0a] >> 4) & 3 : 0;
+            if(!com0) return timer1;
+            // Timer0 and Timer1 on one pin give their OR (2586Q Tables 10-4
+            // and 10-5, p. 63). A held level masks the other output (high) or
+            // leaves it (low). Two carriers are independent and the host has
+            // one (frequency, duty) per pad: the faster carrier is kept with
+            // the OR of the mean duties, as for OC0A/OC1C on the ATmega32U4.
+            if(timer0.frequency == 0)
+                return (gpio == 0 ? cpu.timer0.ocA : cpu.timer0.ocB) ? Pwm{} : timer1;
+            if(timer1.frequency == 0) return level1 ? Pwm{} : timer0;
+            return {std::max(timer0.frequency, timer1.frequency),
+                1 - (1 - timer0.duty) * (1 - timer1.duty)};
         }
         if(twi_owns(gpio)) return {};
         if(cpu.is_2560()) return mega_pwm(gpio);
@@ -1197,6 +1243,11 @@ struct Avr {
             std::array<Pwm,15> result{};
             result[0] = pwm(0);
             result[1] = pwm(1);
+            // Timer1's OC1B and its inverse (ATtiny85 PB4, PB3).
+            if(cpu.is_tiny85()) {
+                result[3] = pwm(3);
+                result[4] = pwm(4);
+            }
             return result;
         }
         if(cpu.is_2560()) return {pwm(2),pwm(3),pwm(4),pwm(5),pwm(6),pwm(7),pwm(8),

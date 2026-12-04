@@ -422,6 +422,12 @@ struct tiny_regs_t
 
     // Timer0 bits in TIFR (and the same positions in TIMSK).
     uint8_t ocf0a, ocf0b, tov0;
+    // Timer1 bits in TIFR and TIMSK, 0 on a chip without Timer1, and every
+    // timer bit of the two registers.
+    uint8_t ocf1a, ocf1b, tov1, timer_flags;
+    // Data addresses of the first and last Timer1, PLL and dead time
+    // register (absim_tiny85.hpp); 0 on a chip without them.
+    uint16_t timer1_first, timer1_last;
     // PRR bits.
     uint8_t prtim0, pradc;
     // INT0 pad as a port B bit mask.
@@ -447,6 +453,8 @@ struct tiny_regs_t
     // Interrupt vector numbers (word addresses).
     uint8_t int0_vect, pcint0_vect, tim0_ovf_vect, ee_rdy_vect, ana_comp_vect,
         tim0_compa_vect, tim0_compb_vect, wdt_vect, adc_vect;
+    // Timer1 vectors; 0 (never requested) on a chip without Timer1.
+    uint8_t tim1_compa_vect, tim1_ovf_vect, tim1_compb_vect;
 
     // Flash and data space (registers, I/O and SRAM) sizes in bytes.
     uint16_t program_size, data_size;
@@ -475,6 +483,7 @@ constexpr tiny_regs_t tiny13a_regs()
     r.adcl = 0x24; r.adch = 0x25; r.acsr = 0x28;
 
     r.ocf0a = 0x04; r.ocf0b = 0x08; r.tov0 = 0x02;
+    r.timer_flags = 0x0e;
     r.prtim0 = 0x02; r.pradc = 0x01;
     r.int0_bit = 0x02; // PB1
     r.t0_bit = 0; // T0 (PB2) is not modelled on this profile.
@@ -517,8 +526,12 @@ constexpr tiny_regs_t tiny85_regs()
     r.admux = 0x27; r.adcsra = 0x26; r.adcsrb = 0x23;
     r.adcl = 0x24; r.adch = 0x25; r.acsr = 0x28;
 
-    // TIFR and TIMSK are shared with Timer1 (11.9.7-11.9.8, p. 81).
+    // TIFR and TIMSK are shared with Timer1 (11.9.7-11.9.8, p. 81;
+    // 12.3.7-12.3.8, p. 92-93).
     r.ocf0a = 0x10; r.ocf0b = 0x08; r.tov0 = 0x02;
+    r.ocf1a = 0x40; r.ocf1b = 0x20; r.tov1 = 0x04;
+    r.timer_flags = 0x7e;
+    r.timer1_first = 0x43; r.timer1_last = 0x50; // DTPS1 ... TCCR1 (23, p. 200)
     r.prtim0 = 0x04; r.pradc = 0x01; // 7.5.2, p. 38
     r.int0_bit = 0x04; // PB2 (Table 10-3, p. 60)
     r.t0_bit = 0x04; // PB2 (Table 10-3, p. 60; 11.3.3, p. 67)
@@ -546,6 +559,7 @@ constexpr tiny_regs_t tiny85_regs()
     r.int0_vect = 1; r.pcint0_vect = 2; r.tim0_ovf_vect = 5; r.ee_rdy_vect = 6;
     r.ana_comp_vect = 7; r.adc_vect = 8; r.tim0_compa_vect = 10;
     r.tim0_compb_vect = 11; r.wdt_vect = 12;
+    r.tim1_compa_vect = 3; r.tim1_ovf_vect = 4; r.tim1_compb_vect = 9;
 
     r.program_size = 0x2000; r.data_size = 0x260;
     r.signature[0] = 0x1e; r.signature[1] = 0x93; r.signature[2] = 0x0b;
@@ -869,6 +883,9 @@ struct atmega32u4_t
                     start_tiny_adc();
                 return;
             }
+            // ATtiny85 Timer1, PLL and dead time registers (absim_tiny85.hpp).
+            if(ptr >= t.timer1_first && ptr <= t.timer1_last && st_tiny85_timer1(ptr, x))
+                return;
             if(ptr == t.admux) x &= t.admux_mask;
             else if(ptr == t.acsr) // ACO is read-only and ACI is write-one-to-clear.
             {
@@ -1256,6 +1273,26 @@ struct atmega32u4_t
     // T0 synchronizer and edge detector stages, bit 0 the newest sample.
     uint8_t tiny_t0_sync = 0;
     void update_tiny_timer(uint32_t cycles);
+    // ATtiny85 Timer1 with its PLL clock and the dead time generator
+    // (2586Q 12, 14); the behaviour is in absim_tiny85.hpp.
+    struct tiny85_timer1_t
+    {
+        uint64_t last_cycle;  // CPU cycle Timer1 is accounted up to
+        uint64_t pck_rem;     // PCK remainder, in 1/source_clock_hz() units
+        uint32_t prescaler;   // 14-bit prescaler, in T1CK clocks
+        uint32_t to_event;    // timer clocks until the next counter event
+        uint8_t ocr1a, ocr1b; // compare values in use (PWM latches them)
+        bool oc1a, oc1b;      // OC1A and OC1B ahead of the dead time generator
+    };
+    struct tiny85_pwm_t { double frequency, duty; };
+    tiny85_timer1_t tiny85_t1{};
+    void tiny85_timer1_reset();
+    void tiny85_timer1_update();
+    void tiny85_timer1_clock();
+    void tiny85_timer1_schedule();
+    bool st_tiny85_timer1(uint16_t ptr, uint8_t x);
+    int tiny85_timer1_output(unsigned gpio) const;
+    tiny85_pwm_t tiny85_timer1_pwm(unsigned gpio) const;
     // Called by the board adapter with the synchronizer's actual sample cycle,
     // not the later instruction boundary at which the host observes it.
     void timer_external_clock_edge(unsigned timer_number, bool rising,

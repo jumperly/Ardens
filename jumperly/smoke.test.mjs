@@ -1636,3 +1636,347 @@ test('ATtiny85 sleep', async () => {
     });
   }
 });
+
+// ATtiny85 Timer1, its PLL clock and the dead time generator (2586Q 12, 14).
+// TCCR1 (12.3.1, p. 89): CTC1 bit 7, PWM1A bit 6, COM1A1:0 bits 5:4, CS13:10 bits 3:0. GTCCR (12.3.2,
+// p. 90-91): TSM bit 7, PWM1B bit 6, COM1B1:0 bits 5:4, FOC1B bit 3, FOC1A bit 2, PSR1 bit 1. PLLCSR
+// (12.3.9, p. 94): LSM bit 7, PCKE bit 2, PLLE bit 1, PLOCK bit 0. TIFR and TIMSK (12.3.7-12.3.8,
+// p. 92-93): OCF1A and OCIE1A bit 6, OCF1B and OCIE1B bit 5, TOV1 and TOIE1 bit 2. The factory fuses
+// run the CPU at 1 MHz, the 8 MHz RC oscillator divided by 8 (Table 6-15, p. 33).
+const T1 = {
+  CTC1: 0x80, PWM1A: 0x40, COM1A1: 0x20, COM1A0: 0x10, TSM: 0x80, PWM1B: 0x40, COM1B1: 0x20,
+  COM1B0: 0x10, FOC1B: 0x08, FOC1A: 0x04, PSR1: 0x02, LSM: 0x80, PCKE: 0x04, PLLE: 0x02,
+  OCF1A: 0x40, OCF1B: 0x20, TOV1: 0x04,
+};
+const setIo = (io, value) => [ldi(16, value), out(io, 16)];
+const stXInc = (r) => 0x920d | (r << 4); // ST X+, Rr
+const sbiw24 = 0x9701; // SBIW r25:r24, 1
+const brne = (k) => 0xf401 | ((k & 0x7f) << 3);
+const sbrs = (r, b) => 0xfe00 | (r << 4) | b; // SBRS Rr, b
+// TIFR (I/O 0x38) is out of SBIS reach (I/O 0x00-0x1F): IN, SBRS, RJMP back to the IN.
+const waitTov1 = [inp(17, T85.TIFR), sbrs(17, 2), rjmp(-3)];
+const near = (actual, expected, what) =>
+  assert.ok(Math.abs(actual - expected) < 1e-9, `${what}: ${actual}, expected ${expected}`);
+// Runs `clocks` CPU clocks (avr_run stops at every pin and PWM change).
+const runClocks = (e, a, clocks) => {
+  const target = e.avr_cycles(a) + clocks * e.avr_clock_divider(a);
+  while (e.avr_cycles(a) < target && !e.avr_halted(a))
+    e.avr_run(a, Math.min(1 << 20, target - e.avr_cycles(a)));
+};
+
+test('ATtiny85 Timer1: OCR1C resets to 0xFF; CTC1 clears TCNT1 after OCR1C, normal mode runs past it', async () => {
+  // OCR1C initial value 0xFF (12.3.6, p. 92). With CTC1 TCNT1 is reset to 0x00 after a compare match
+  // with OCR1C (12.3.1, p. 89); without CTC1 it counts on to 0xFF. CS1 = 0001 counts CK (Table 12-5,
+  // p. 89), so twelve INs one clock apart read consecutive counts.
+  const reads = Array.from({ length: 12 }, (_, i) => inp(1 + i, T85.TCNT1));
+  for (const [tccr1, clears] of [[T1.CTC1 | 1, true], [1, false]]) {
+    await withTiny85([inp(20, T85.OCR1C), ...setIo(T85.OCR1C, 9), ...setIo(T85.TCCR1, tccr1), ...reads, LOOP],
+      (e, a) => {
+        settle(e, a);
+        assert.equal(e.avr_data_read(a, 20), 0xff);
+        const values = reads.map((_, i) => e.avr_data_read(a, 1 + i));
+        for (let i = 1; i < values.length; i++)
+          assert.equal(values[i], clears && values[i - 1] === 9 ? 0 : (values[i - 1] + 1) & 0xff, `${values}`);
+        assert.equal(values.includes(0), clears, `${values}`);
+        assert.equal(values.some((v) => v > 9), !clears, `${values}`);
+      });
+  }
+});
+
+test('ATtiny85 Timer1 flags OCF1A, OCF1B, TOV1 and vectors 0x0003, 0x0004, 0x0009 by priority', async () => {
+  // TCNT1 = 0xFE, OCR1A = 1, OCR1B = 2, normal mode on CK: the counter passes 0xFF -> 0x00 (TOV1,
+  // 12.3.8, p. 93), 0x01 (OCF1A) and 0x02 (OCF1B) while I is clear. Then the timer stops and SEI: the
+  // vectors run lowest address first (4.8, p. 12): TIMER1_COMPA 0x0003, TIMER1_OVF 0x0004,
+  // TIMER1_COMPB 0x0009 (Table 9-1, p. 48). Each handler stores its vector number at X; entering a
+  // vector clears its flag (12.3.8, p. 93).
+  const words = place(
+    [0, [rjmp(14)]],
+    [3, [rjmp(40 - 3 - 1)]],
+    [4, [rjmp(44 - 4 - 1)]],
+    [9, [rjmp(48 - 9 - 1)]],
+    [15, [ldi(26, 0x60), ldi(27, 0), ...setIo(T85.OCR1A, 1), ...setIo(T85.OCR1B, 2), ...setIo(T85.TCNT1, 0xfe),
+      ...setIo(T85.TIMSK, 0x64), ...setIo(T85.TCCR1, 1), NOP, NOP, NOP, NOP, NOP, NOP, ...setIo(T85.TCCR1, 0),
+      inp(21, T85.TIFR), SEI, LOOP]],
+    [40, [ldi(17, 3), stXInc(17), RETI]],
+    [44, [ldi(17, 4), stXInc(17), RETI]],
+    [48, [ldi(17, 9), stXInc(17), RETI]],
+  );
+  await withTiny85(words, (e, a) => {
+    settle(e, a);
+    assert.equal(e.avr_data_read(a, 21), T1.OCF1A | T1.OCF1B | T1.TOV1);
+    assert.deepEqual([0x60, 0x61, 0x62, 0x63].map((p) => e.avr_data_read(a, p)), [3, 4, 9, 0]);
+    assert.equal(e.avr_data_read(a, T85.TIFR + 0x20), 0);
+    assert.equal(e.avr_halted(a), 0);
+  });
+});
+
+test('ATtiny85 Timer1 TOV1: overflow in normal mode, the OCR1C match in PWM mode', async () => {
+  // In normal mode TOV1 is the overflow, so CTC1 with OCR1C = 9 never sets it; in PWM mode (PWM1A or
+  // PWM1B) the compare match with OCR1C does (12.3.8, p. 93). 30 CK clocks, OCR1C = 9.
+  for (const [tccr1, gtccr, tov] of [[T1.CTC1 | 1, 0, 0], [T1.PWM1A | 1, 0, T1.TOV1], [1, T1.PWM1B, T1.TOV1]]) {
+    await withTiny85([...setIo(T85.OCR1C, 9), ...setIo(T85.GTCCR, gtccr), ...setIo(T85.TCCR1, tccr1),
+      ...Array(30).fill(NOP), inp(20, T85.TIFR), LOOP], (e, a) => {
+      settle(e, a);
+      assert.equal(e.avr_data_read(a, 20) & T1.TOV1, tov,
+        `TCCR1 0x${tccr1.toString(16)}, GTCCR 0x${gtccr.toString(16)}`);
+    });
+  }
+});
+
+test('ATtiny85 Timer1 prescaler: CS1 = 0001...1111 count CK...CK/16384', async () => {
+  // Table 12-5 (p. 89-90): CS1 = n selects CK / 2^(n - 1). PSR1 resets the prescaler first (12.3.2,
+  // p. 91). TCCR1 is written in the fourth clock; after about 20 periods of the selected clock TCNT1
+  // reads 20, give or take one count for the clock in which the write takes effect.
+  for (let cs = 1; cs <= 15; cs++) {
+    const n = 2 ** (cs - 1);
+    await withTiny85([...setIo(T85.GTCCR, T1.PSR1), ...setIo(T85.TCCR1, cs), LOOP], (e, a) => {
+      const start = e.avr_cycles(a);
+      runClocks(e, a, 3 + 20 * n);
+      const clocks = (e.avr_cycles(a) - start) / 8 - 3;
+      const tcnt = e.avr_data_read(a, T85.TCNT1 + 0x20);
+      assert.ok(Math.abs(tcnt - clocks / n) <= 1, `CS1 ${cs}: TCNT1 ${tcnt} after ${clocks} clocks`);
+    });
+  }
+});
+
+test('ATtiny85 Timer1 PWM1A: f = CK / (OCR1C + 1), duty OCR1A / (OCR1C + 1)', async () => {
+  // fPWM = fTCK1 / (OCR1C + 1) (12.2.2, p. 87). COM1A = 10 clears OC1A on the compare match and sets it
+  // at TCNT1 = 0x00 (Table 12-1, p. 86); the output changes when the counter value matches OCR1A
+  // (p. 86, 91), so it is high OCR1A of every OCR1C + 1 counts. COM1A = 11 is the inverse. OCR1A is
+  // latched when TCNT1 reaches OCR1C (p. 86): the duty shows after the first period. CS1 = 0010 is
+  // CK/2 (Table 12-5): f = 1 MHz / (2 x 100) = 5 kHz. The inverted output on PB0 is not connected.
+  for (const [com, duty] of [[T1.COM1A1, 0.25], [T1.COM1A1 | T1.COM1A0, 0.75]]) {
+    await withTiny85([...setIo(T85.OCR1C, 99), ...setIo(T85.OCR1A, 25), ...setIo(T85.TCCR1, T1.PWM1A | com | 2),
+      ...setIo(T85.DDRB, 0x03), LOOP], (e, a) => {
+      runClocks(e, a, 600);
+      near(e.avr_pwm_freq(a, 1), 5000, `COM1A ${com >> 4}: PB1 frequency`);
+      near(e.avr_pwm_duty(a, 1), duty, `COM1A ${com >> 4}: PB1 duty`);
+      assert.equal(e.avr_pwm_freq(a, 0), 0);
+    });
+  }
+  // Table 12-2 (p. 87): with COM1A = 10, OCR1A = 0x00 holds OC1A low and OCR1A = OCR1C holds it high.
+  for (const [ocr, state] of [[0, 1], [99, 2]]) {
+    await withTiny85([...setIo(T85.OCR1C, 99), ...setIo(T85.OCR1A, ocr),
+      ...setIo(T85.TCCR1, T1.PWM1A | T1.COM1A1 | 2), ...setIo(T85.DDRB, 0x02), LOOP], (e, a) => {
+      runClocks(e, a, 600);
+      assert.equal(e.avr_pwm_freq(a, 1), 0, `OCR1A ${ocr}`);
+      assert.equal(e.avr_gpio_state(a, 1), state, `OCR1A ${ocr}`);
+    });
+  }
+});
+
+test('ATtiny85 Timer1 COM1x = 01 adds the inverted outputs on PB0 and PB3', async () => {
+  // Table 12-1 (p. 86): COM1x = 01 drives OC1x and its inverse. OC1A is PB1 and the inverted OC1A PB0;
+  // OC1B is PB4 and the inverted OC1B PB3 (12.2.2, p. 86; Tables 10-4 and 10-5, p. 63). Each pin needs
+  // its DDRB bit (12.3.1, p. 89). CS1 = 0010, OCR1C = 99: 5 kHz; OCR1x = 25 gives 25 % and 75 %.
+  await withTiny85([...setIo(T85.OCR1C, 99), ...setIo(T85.OCR1A, 25),
+    ...setIo(T85.TCCR1, T1.PWM1A | T1.COM1A0 | 2), ...setIo(T85.DDRB, 0x03), LOOP], (e, a) => {
+    runClocks(e, a, 600);
+    near(e.avr_pwm_freq(a, 1), 5000, 'PB1 frequency');
+    near(e.avr_pwm_duty(a, 1), 0.25, 'PB1 duty');
+    near(e.avr_pwm_freq(a, 0), 5000, 'PB0 frequency');
+    near(e.avr_pwm_duty(a, 0), 0.75, 'PB0 duty');
+  });
+  await withTiny85([...setIo(T85.OCR1C, 99), ...setIo(T85.OCR1B, 25), ...setIo(T85.GTCCR, T1.PWM1B | T1.COM1B0),
+    ...setIo(T85.TCCR1, 2), ...setIo(T85.DDRB, 0x18), LOOP], (e, a) => {
+    runClocks(e, a, 600);
+    near(e.avr_pwm_freq(a, 4), 5000, 'PB4 frequency');
+    near(e.avr_pwm_duty(a, 4), 0.25, 'PB4 duty');
+    near(e.avr_pwm_freq(a, 3), 5000, 'PB3 frequency');
+    near(e.avr_pwm_duty(a, 3), 0.75, 'PB3 duty');
+  });
+  // Without DDB0 the inverted OC1A does not reach PB0.
+  await withTiny85([...setIo(T85.OCR1C, 99), ...setIo(T85.OCR1A, 25),
+    ...setIo(T85.TCCR1, T1.PWM1A | T1.COM1A0 | 2), ...setIo(T85.DDRB, 0x02), LOOP], (e, a) => {
+    runClocks(e, a, 600);
+    assert.equal(e.avr_pwm_freq(a, 0), 0);
+    assert.equal(e.avr_gpio_state(a, 0), 0);
+  });
+});
+
+test('ATtiny85 Timer1 normal mode: COM1A = 01 toggles OC1A, the inverted OC1A is not connected', async () => {
+  // Table 12-4 (p. 89): COM1A = 01 toggles OC1A on each compare match in normal mode; "OC1A [inverted]
+  // is not connected in normal mode" (p. 89, checked on the page image). CTC1, OCR1C = 9, OCR1A = 4 on
+  // CK: one match every 10 counts, so OC1A toggles at 1 MHz / (2 x 10) = 50 kHz.
+  await withTiny85([...setIo(T85.OCR1C, 9), ...setIo(T85.OCR1A, 4), ...setIo(T85.TCCR1, T1.CTC1 | T1.COM1A0 | 1),
+    ...setIo(T85.DDRB, 0x03), LOOP], (e, a) => {
+    runClocks(e, a, 100);
+    near(e.avr_pwm_freq(a, 1), 50000, 'PB1 frequency');
+    near(e.avr_pwm_duty(a, 1), 0.5, 'PB1 duty');
+    assert.equal(e.avr_pwm_freq(a, 0), 0);
+    assert.equal(e.avr_gpio_state(a, 0), 1); // PB0 stays a port output, PORTB0 = 0.
+  });
+});
+
+test('ATtiny85 FOC1A and FOC1B force the compare action in normal mode only, without flags', async () => {
+  // FOC1x changes OC1x by COM1x "as if a compare match had occurred, but no interrupt is generated",
+  // reads zero, and is not in use when PWM1x is set (12.3.2, p. 90-91). COM1x = 11 sets the output
+  // (Tables 12-4 and 12-6, p. 89-90). The timer is stopped (CS1 = 0000).
+  const setup = [...setIo(T85.DDRB, 0x12), ...setIo(T85.GTCCR, T1.COM1B1 | T1.COM1B0)];
+  await withTiny85([...setup, ...setIo(T85.TCCR1, T1.COM1A1 | T1.COM1A0),
+    ...setIo(T85.GTCCR, T1.COM1B1 | T1.COM1B0 | T1.FOC1A), inp(20, T85.GTCCR), inp(21, T85.TIFR), LOOP], (e, a) => {
+    settle(e, a);
+    assert.equal(e.avr_gpio_state(a, 1), 2);
+    assert.equal(e.avr_gpio_state(a, 4), 1);
+    assert.equal(e.avr_data_read(a, 20), T1.COM1B1 | T1.COM1B0);
+    assert.equal(e.avr_data_read(a, 21), 0);
+  });
+  await withTiny85([...setup, ...setIo(T85.TCCR1, T1.COM1A1 | T1.COM1A0),
+    ...setIo(T85.GTCCR, T1.COM1B1 | T1.COM1B0 | T1.FOC1B), LOOP], (e, a) => {
+    settle(e, a);
+    assert.equal(e.avr_gpio_state(a, 1), 1);
+    assert.equal(e.avr_gpio_state(a, 4), 2);
+  });
+  await withTiny85([...setup, ...setIo(T85.TCCR1, T1.PWM1A | T1.COM1A1 | T1.COM1A0),
+    ...setIo(T85.GTCCR, T1.COM1B1 | T1.COM1B0 | T1.FOC1A), LOOP], (e, a) => {
+    settle(e, a);
+    assert.equal(e.avr_gpio_state(a, 1), 1);
+  });
+});
+
+test('ATtiny85 Timer1 PSR1 resets the prescaler and leaves TCNT1; TSM does not hold it', async () => {
+  // PSR1 resets the Timer1 prescaler, TCNT1 is unaffected and the bit reads zero (12.3.2, p. 91).
+  // CS1 = 1111 is CK/16384 (Table 12-5): the first count comes 16384 clocks after a prescaler reset.
+  // The program resets it, starts the timer, waits about 12000 clocks and resets it again, which moves
+  // the count from about 16400 to about 28400. TSM keeps only PSR0 asserted (11.9.1, p. 77): PSR1
+  // still reads zero with TSM set.
+  await withTiny85([...setIo(T85.TCNT1, 0x40), ...setIo(T85.GTCCR, T1.PSR1), ...setIo(T85.TCCR1, 0x0f),
+    ldi(24, 3000 & 0xff), ldi(25, 3000 >> 8), sbiw24, brne(-2),
+    ...setIo(T85.GTCCR, T1.TSM | T1.PSR1), inp(20, T85.GTCCR), ...setIo(T85.GTCCR, 0), LOOP], (e, a) => {
+    runClocks(e, a, 20000);
+    assert.equal(e.avr_data_read(a, 20), T1.TSM);
+    assert.equal(e.avr_data_read(a, T85.TCNT1 + 0x20), 0x40);
+    runClocks(e, a, 9000);
+    assert.equal(e.avr_data_read(a, T85.TCNT1 + 0x20), 0x41);
+  });
+});
+
+test('ATtiny85 PLLCSR: PLOCK with PLLE, PCKE only after PLLE, LSM; DTPS1, DT1A and DT1B', async () => {
+  // PCKE "can be set only if PLLE bit is set" and "only, if the PLL has been enabled earlier"; bits
+  // 6:3 read zero (12.3.9, p. 94). PLOCK comes with PLLE (spec Р10). DTPS1 keeps bits 1:0 (14.1.1,
+  // p. 106); DT1A and DT1B are 8-bit R/W (14.1.2-14.1.3, p. 107).
+  const writes = [0xff, 0x00, T1.PCKE, T1.PLLE, T1.PCKE | T1.PLLE, T1.LSM | T1.PCKE | T1.PLLE];
+  await withTiny85([...writes.flatMap((value, i) => [...setIo(T85.PLLCSR, value), inp(1 + i, T85.PLLCSR)]),
+    ...setIo(T85.DTPS1, 0xff), inp(10, T85.DTPS1), ...setIo(T85.DT1A, 0xa5), inp(11, T85.DT1A),
+    ...setIo(T85.DT1B, 0x5a), inp(12, T85.DT1B), LOOP], (e, a) => {
+    settle(e, a);
+    assert.deepEqual(writes.map((_, i) => e.avr_data_read(a, 1 + i)), [0x83, 0x00, 0x00, 0x03, 0x07, 0x87]);
+    assert.deepEqual([10, 11, 12].map((r) => e.avr_data_read(a, r)), [0x03, 0xa5, 0x5a]);
+  });
+});
+
+test('ATtiny85 Timer1 counts the 64 MHz PCK with PCKE and 32 MHz with LSM, whatever CLKPR', async () => {
+  // PCKE makes PCK, 64 MHz or 32 MHz with LSM, the Timer1 clock (12.1, p. 83; 12.3.9, p. 94). CS1 =
+  // 0001 counts it undivided; two TCNT1 reads two CPU clocks apart differ by 2 us x PCK at the 1 MHz
+  // CPU clock, 0.25 us x PCK with CLKPR dividing by 1 (8 MHz, Table 6-15, p. 33). fPWM = PCK /
+  // (OCR1C + 1) = 250 kHz at OCR1C = 255 (Table 12-3, p. 88), half that with LSM, whatever CLKPR.
+  for (const [lsm, clkpr, delta, freq] of [[0, undefined, 128, 250000], [T1.LSM, undefined, 64, 125000],
+    [0, 0, 16, 250000], [T1.LSM, 0, 8, 125000]]) {
+    await withTiny85([
+      ...(clkpr === undefined ? [] : [ldi(16, 0x80), ldi(17, clkpr), out(T85.CLKPR, 16), out(T85.CLKPR, 17)]),
+      ...setIo(T85.PLLCSR, lsm | T1.PLLE), ...setIo(T85.PLLCSR, lsm | T1.PCKE | T1.PLLE),
+      ...setIo(T85.OCR1A, 128), ...setIo(T85.TCCR1, 1), inp(1, T85.TCNT1), NOP, inp(2, T85.TCNT1),
+      ...setIo(T85.TCCR1, T1.PWM1A | T1.COM1A1 | 1), ...setIo(T85.DDRB, 0x02), LOOP], (e, a) => {
+      runClocks(e, a, 2000);
+      const what = `LSM ${lsm >> 7}, CLKPR ${clkpr ?? 3}`;
+      assert.equal((e.avr_data_read(a, 2) - e.avr_data_read(a, 1)) & 0xff, delta, what);
+      near(e.avr_pwm_freq(a, 1), freq, `${what}: frequency`);
+      near(e.avr_pwm_duty(a, 1), 0.5, `${what}: duty`);
+    });
+  }
+});
+
+test('ATtiny85 dead time shortens each arm by DT1xH or DT1xL prescaled Timer1 clocks', async () => {
+  // Figures 14-2 and 14-3 (p. 105-106): the dead time counter delays the rising edge of OC1x by DT1xH
+  // and that of the inverted OC1x by DT1xL clocks of the dead time prescaler, which divides the
+  // Timer1 clock (PCK or CK) by 1, 2, 4 or 8 (DTPS1, Table 14-1, p. 106). DT1A and DT1B: bits 7:4 for
+  // OC1x, bits 3:0 for the inverted OC1x (14.1.2-14.1.3, p. 107). The duty of each arm is its high
+  // time over the period (spec Р9). OCR1C = 99, OCR1x = 50 (COM1x = 01, Table 12-1).
+  const cases = [
+    // CS1 = 0001 (CK), DTPS1 = 01 (2x), DT1A = 0x52: 50 - 10 and 50 - 4 of 100 clocks.
+    { cs: 1, dtps: 1, dt: 0x52, b: false, f: 10000, duty: [0.40, 0.46] },
+    // CS1 = 0010 (CK/2): a period is 200 CK, the dead time still counts CK: 100 - 10, 100 - 4.
+    { cs: 2, dtps: 1, dt: 0x52, b: false, f: 5000, duty: [0.45, 0.48] },
+    // Channel B, DTPS1 = 11 (8x), DT1B = 0x31: 50 - 24 and 50 - 8.
+    { cs: 1, dtps: 3, dt: 0x31, b: true, f: 10000, duty: [0.26, 0.42] },
+    // DT1AH = 15 x 8 = 120 clocks exceed the 50-clock pulse: OC1A never rises.
+    { cs: 1, dtps: 3, dt: 0xf0, b: false, f: 10000, duty: [0, 0.5] },
+  ];
+  for (const { cs, dtps, dt, b, f, duty } of cases) {
+    const setup = b
+      ? [...setIo(T85.OCR1B, 50), ...setIo(T85.DT1B, dt), ...setIo(T85.GTCCR, T1.PWM1B | T1.COM1B0),
+        ...setIo(T85.TCCR1, cs), ...setIo(T85.DDRB, 0x18)]
+      : [...setIo(T85.OCR1A, 50), ...setIo(T85.DT1A, dt), ...setIo(T85.TCCR1, T1.PWM1A | T1.COM1A0 | cs),
+        ...setIo(T85.DDRB, 0x03)];
+    await withTiny85([...setIo(T85.OCR1C, 99), ...setIo(T85.DTPS1, dtps), ...setup, LOOP], (e, a) => {
+      runClocks(e, a, 600);
+      const [pin, inverted] = b ? [4, 3] : [1, 0];
+      const what = `CS1 ${cs}, DTPS1 ${dtps}, DT 0x${dt.toString(16)}`;
+      near(e.avr_pwm_freq(a, pin), f, `${what}: OC1x frequency`);
+      near(e.avr_pwm_duty(a, pin), duty[0], `${what}: OC1x duty`);
+      near(e.avr_pwm_freq(a, inverted), f, `${what}: inverted frequency`);
+      near(e.avr_pwm_duty(a, inverted), duty[1], `${what}: inverted duty`);
+    });
+  }
+});
+
+test('ATtiny85 PRTIM1 stops Timer1, which then continues from where it stopped', async () => {
+  // PRTIM1, PRR bit 3, shuts Timer1 down; "When the Timer/Counter1 is enabled, operation will continue
+  // like before the shutdown" (7.5.2, p. 38). On CK two reads ten clocks apart under PRTIM1 agree; after
+  // PRTIM1 is cleared the next read, two clocks later, is one or two counts on.
+  await withTiny85([...setIo(T85.TCCR1, 1), ...setIo(T85.PRR, 0x08), inp(1, T85.TCNT1), ...Array(9).fill(NOP),
+    inp(2, T85.TCNT1), ...setIo(T85.PRR, 0), inp(3, T85.TCNT1), LOOP], (e, a) => {
+    settle(e, a);
+    const [r1, r2, r3] = [1, 2, 3].map((r) => e.avr_data_read(a, r));
+    assert.equal(r2, r1);
+    assert.ok(r3 - r2 >= 1 && r3 - r2 <= 2, `${r1} ${r2} ${r3}`);
+  });
+});
+
+test('ATtiny85 Timer1: a TCNT1 write equal to OCR1A gives no compare match', async () => {
+  // "A software write that sets TCNT1 and OCR1A to the same value does not generate a compare match"
+  // (12.3.4, p. 91). OCR1A = 5, TCNT1 = 5, then 20 clocks on CK in normal mode: the counter leaves 5
+  // and does not come back to it before it wraps.
+  await withTiny85([...setIo(T85.OCR1A, 5), ...setIo(T85.TCCR1, 1), ...setIo(T85.TCNT1, 5),
+    ...Array(20).fill(NOP), inp(20, T85.TIFR), LOOP], (e, a) => {
+    settle(e, a);
+    assert.equal(e.avr_data_read(a, 20) & T1.OCF1A, 0);
+  });
+});
+
+test('ATtiny85 Timer1 PWM buffers OCR1A until TCNT1 reaches OCR1C', async () => {
+  // In PWM mode a written OCR1A reads back at once and is latched when the counter reaches OCR1C
+  // (12.2.2, p. 86-87); TOV1 marks that compare match in PWM mode (12.3.8, p. 93). The program waits
+  // for the second TOV1, writes OCR1A = 75 and reads it back. CS1 = 0100 (CK/8) and OCR1C = 99 make an
+  // 800-clock period: the new duty shows about 800 clocks after the write.
+  await withTiny85([...setIo(T85.OCR1C, 99), ...setIo(T85.OCR1A, 25),
+    ...setIo(T85.TCCR1, T1.PWM1A | T1.COM1A1 | 4), ...setIo(T85.DDRB, 0x02), ...waitTov1,
+    ...setIo(T85.TIFR, T1.TOV1), ...waitTov1, ...setIo(T85.OCR1A, 75), inp(20, T85.OCR1A), LOOP],
+  (e, a) => {
+    runClocks(e, a, 2000);
+    assert.equal(e.avr_data_read(a, 20), 75);
+    near(e.avr_pwm_duty(a, 1), 0.25, 'before the latch');
+    runClocks(e, a, 600);
+    near(e.avr_pwm_duty(a, 1), 0.75, 'after the latch');
+  });
+});
+
+test('ATtiny85 Timer1 runs in Idle and stops in ADC Noise Reduction and Power-down', async () => {
+  // clkI/O and clkPCK run in Idle only (Table 7-1, p. 34). TIMER1_OVF (0x0004) on CK every 256 clocks
+  // wakes Idle; in the other modes the timer stands and nothing wakes the chip. MCUCR: SE bit 5, SM1:0
+  // bits 4:3 (Table 7-2, p. 38).
+  for (const [sm, wakes] of [[0, true], [1, false], [2, false]]) {
+    const words = place(
+      [0, [rjmp(14)]],
+      [4, [rjmp(40 - 4 - 1)]],
+      [15, [...setIo(T85.TIMSK, T1.TOV1), ...setIo(T85.TCCR1, 1), ...setIo(T85.MCUCR, 0x20 | (sm << 3)), SEI,
+        SLEEP, sbi(T85.DDRB, 0), LOOP]],
+      [40, [inc(20), RETI]],
+    );
+    await withTiny85(words, (e, a) => {
+      runClocks(e, a, 2000);
+      assert.equal(e.avr_gpio_state(a, 0) === 1, wakes, `SM ${sm}`);
+      assert.equal(e.avr_data_read(a, 20) > 0, wakes, `SM ${sm}`);
+    });
+  }
+});

@@ -9,7 +9,313 @@ namespace absim
 // (port B, INT0 and PCINT, Timer0, EEPROM, watchdog, sleep, CLKPR) live with
 // the ATtiny13A code and read the chip's layout from tiny().
 //
-// Until these blocks are written their registers are plain storage: valid
-// data addresses in data_address_valid() with no behaviour.
+// Registers of blocks not written yet are plain storage: valid data
+// addresses in data_address_valid() with no behaviour.
+
+namespace t85
+{
+// Data addresses (I/O address + 0x20), register summary (23, p. 200).
+constexpr uint16_t PRR = 0x40, DTPS1 = 0x43, DT1B = 0x44, DT1A = 0x45, PLLCSR = 0x47,
+    OCR1B = 0x4b, GTCCR = 0x4c, OCR1C = 0x4d, OCR1A = 0x4e, TCNT1 = 0x4f, TCCR1 = 0x50;
+// TCCR1 (12.3.1, p. 89), GTCCR (12.3.2, p. 90), PLLCSR (12.3.9, p. 94),
+// PRR (7.5.2, p. 38).
+constexpr uint8_t CTC1 = 0x80, PWM1A = 0x40, PWM1B = 0x40, FOC1B = 0x08, FOC1A = 0x04,
+    PSR1 = 0x02, PSR0 = 0x01, LSM = 0x80, PCKE = 0x04, PLLE = 0x02, PLOCK = 0x01,
+    PRTIM1 = 0x08;
+// PCK, the fast peripheral clock: 64 MHz, 32 MHz in Low Speed Mode (12.1,
+// p. 83; 12.3.9, p. 94).
+constexpr uint64_t PCK_HZ = 64000000, PCK_LSM_HZ = 32000000;
+
+// Timer clocks from TCNT1 = c until it reads v. The counter counts up and
+// goes back to 0x00 after OCR1C (`top`) when `clears` (CTC1 or a PWM mode)
+// and it is not above OCR1C, after 0xFF otherwise. UINT32_MAX: never.
+inline uint32_t timer1_distance(uint8_t c, uint8_t v, bool clears, uint8_t top)
+{
+    if(clears && c <= top)
+    {
+        if(v > top) return UINT32_MAX;
+        return v > c ? uint32_t(v - c) : uint32_t(top - c) + 1 + v;
+    }
+    if(v > c) return uint32_t(v - c);
+    if(clears && v > top) return UINT32_MAX;
+    return 0x100u - c + v;
+}
+}
+
+void atmega32u4_t::tiny85_timer1_reset()
+{
+    // OCR1C resets to 0xFF (12.3.6, p. 92), the other Timer1 registers to
+    // zero. With the PLL as the system clock (CKSEL = 0001, Table 6-1) PLLE
+    // always reads one (12.3.9, p. 94); PLOCK follows it (spec Р10).
+    data[t85::OCR1C] = 0xff;
+    const bool pll_clock = (fuse_lo & 0x0f) == 0x01;
+    data[t85::PLLCSR] = pll_clock ? t85::PLLE | t85::PLOCK : 0;
+    tiny85_t1 = {};
+    tiny85_t1.last_cycle = cycle_count;
+    tiny85_timer1_schedule();
+}
+
+// Timer1 accounting, at the end of every executed step (advance_cycle) and
+// before a write that changes how it counts.
+//
+// Two clock domains (12.1-12.2, p. 83-84). In the synchronous mode Timer1
+// counts CK, the system clock after CLKPR, one per CPU clock. In the
+// asynchronous mode (PCKE) it counts PCK, 64 MHz or 32 MHz with LSM, which
+// the PLL makes from the RC oscillator and CLKPR does not divide: the
+// elapsed CPU clocks are converted at the CLKPR divider in force while they
+// ran, the remainder carried over, so a CLKPR change neither gains nor loses
+// PCK clocks. The synchronization registers between the domains (Figure
+// 12-2, p. 84; 12.3.3, p. 91) delay TCNT1, the flags and written values by
+// one or two clocks; that delay is not modelled, and neither is the PLL lock
+// time: PLOCK comes with PLLE (spec Р10).
+void atmega32u4_t::tiny85_timer1_update()
+{
+    auto& s = tiny85_t1;
+    const uint64_t elapsed = cycle_count - s.last_cycle;
+    s.last_cycle = cycle_count;
+    if(!elapsed) return;
+    // clkI/O and clkPCK run awake and in Idle only (Table 7-1, p. 34);
+    // PRTIM1 freezes the module (7.3, p. 36; 7.5.2, p. 38).
+    if((sleep328p && sleep328p_mode != 0) || (data[t85::PRR] & t85::PRTIM1)) return;
+    const uint8_t pllcsr = data[t85::PLLCSR];
+    uint64_t clocks = elapsed;
+    if(pllcsr & t85::PCKE)
+    {
+        // Without PLLE the PLL is stopped and there is no PCK (12.3.9).
+        if(!(pllcsr & t85::PLLE)) return;
+        const uint64_t pck = (pllcsr & t85::LSM) ? t85::PCK_LSM_HZ : t85::PCK_HZ;
+        const uint64_t total = s.pck_rem + elapsed * clock_divider() * pck;
+        clocks = total / source_clock_hz();
+        s.pck_rem = total % source_clock_hz();
+    }
+    // The 14-bit prescaler counts T1CK whatever CS1 selects (Figure 12-1,
+    // p. 83); CS1 = n takes T1CK / 2^(n - 1) from it (Table 12-5, p. 89-90).
+    const uint64_t before = s.prescaler;
+    s.prescaler = uint32_t((before + clocks) & 0x3fff);
+    const uint32_t cs = data[t85::TCCR1] & 0x0f;
+    if(!cs) return;
+    uint64_t ticks = ((before + clocks) >> (cs - 1)) - (before >> (cs - 1));
+    // Clocks without an effect only move TCNT1; 0x00 is always an event, so
+    // that never wraps.
+    while(ticks >= s.to_event)
+    {
+        ticks -= s.to_event;
+        data[t85::TCNT1] = uint8_t(data[t85::TCNT1] + s.to_event - 1);
+        tiny85_timer1_clock();
+        tiny85_timer1_schedule();
+    }
+    data[t85::TCNT1] = uint8_t(data[t85::TCNT1] + ticks);
+    s.to_event -= uint32_t(ticks);
+}
+
+// One Timer1 clock: TCNT1 moves on, the compare matches set their flags and
+// outputs (12.2-12.3, p. 85-93; the model's reading of the datasheet is in
+// the facts file, section 12.1).
+void atmega32u4_t::tiny85_timer1_clock()
+{
+    auto& s = tiny85_t1;
+    const tiny_regs_t& t = tiny();
+    const uint8_t tccr1 = data[t85::TCCR1], gtccr = data[t85::GTCCR];
+    const uint8_t top = data[t85::OCR1C];
+    const bool pwm_a = (tccr1 & t85::PWM1A) != 0, pwm_b = (gtccr & t85::PWM1B) != 0;
+    const bool pwm = pwm_a || pwm_b;
+    // CTC1 and the PWM modes reset the counter after the OCR1C match (12.3.1-
+    // 12.3.2, p. 89-90), at the next timer clock: the period is OCR1C + 1
+    // timer clocks (fPWM, p. 87).
+    const bool clears = pwm || (tccr1 & t85::CTC1);
+    const uint8_t c = data[t85::TCNT1];
+    const uint8_t n = clears && c == top ? 0 : uint8_t(c + 1);
+    // A match needs the counter to count to the value (12.3.4-12.3.6, p. 91-92).
+    const bool match_a = n == s.ocr1a, match_b = n == s.ocr1b;
+    // TOV1 (12.3.8, p. 93; 12.2, p. 85): the overflow from 0xFF in normal
+    // mode; in PWM mode the OCR1C match, or 0xFF to 0x00 above OCR1C.
+    const bool tov = pwm ? n == top || (c == 0xff && c != top) : c == 0xff;
+    data[t.tifr] |= uint8_t((match_a ? t.ocf1a : 0) | (match_b ? t.ocf1b : 0) | (tov ? t.tov1 : 0));
+    // PWM mode (Table 12-1, p. 86): COM1x = 01 and 10 set OC1x at TCNT1 = 0x00
+    // and clear it on the match, 11 the other way round. At 0x00 the match
+    // comes after BOTTOM, so OCR1x = 0x00 holds the match level; with OCR1x =
+    // OCR1C the match does not act (Table 12-2, p. 87). Normal mode (Tables
+    // 12-4 and 12-6, p. 89-90): toggle, clear or set on the match.
+    auto output = [&](bool& oc, uint8_t com, bool pwm_x, bool match, uint8_t ocr) {
+        if(!com) return;
+        if(pwm_x)
+        {
+            if(n == 0) oc = com != 3;
+            if(match && ocr != top) oc = com == 3;
+        }
+        else if(match) oc = com == 1 ? !oc : com == 3;
+    };
+    output(s.oc1a, (tccr1 >> 4) & 3, pwm_a, match_a, s.ocr1a);
+    output(s.oc1b, (gtccr >> 4) & 3, pwm_b, match_b, s.ocr1b);
+    // PWM mode latches the written OCR1A and OCR1B when the counter reaches
+    // OCR1C (12.2.2, p. 86); each channel by its own PWM1x bit.
+    if(n == top)
+    {
+        if(pwm_a) s.ocr1a = data[t85::OCR1A];
+        if(pwm_b) s.ocr1b = data[t85::OCR1B];
+    }
+    data[t85::TCNT1] = n;
+}
+
+// Timer clocks until the next clock with an effect: 0x00 (overflow, clear,
+// BOTTOM), the compare values and, in PWM mode, OCR1C (TOV1 and the latch).
+void atmega32u4_t::tiny85_timer1_schedule()
+{
+    auto& s = tiny85_t1;
+    const uint8_t c = data[t85::TCNT1], top = data[t85::OCR1C];
+    const bool pwm = (data[t85::TCCR1] & t85::PWM1A) || (data[t85::GTCCR] & t85::PWM1B);
+    const bool clears = pwm || (data[t85::TCCR1] & t85::CTC1);
+    uint32_t next = t85::timer1_distance(c, 0, clears, top);
+    next = std::min(next, t85::timer1_distance(c, s.ocr1a, clears, top));
+    next = std::min(next, t85::timer1_distance(c, s.ocr1b, clears, top));
+    if(pwm) next = std::min(next, t85::timer1_distance(c, top, clears, top));
+    s.to_event = next;
+}
+
+// Timer1, PLL and dead time register writes, DTPS1 (0x43) to TCCR1 (0x50);
+// false for the other registers of that range, which the shared tiny code
+// stores.
+bool atmega32u4_t::st_tiny85_timer1(uint16_t ptr, uint8_t x)
+{
+    auto& s = tiny85_t1;
+    switch(ptr)
+    {
+    case t85::DTPS1: // Bits 7:2 read zero (14.1.1, p. 106).
+        data[ptr] = x & 0x03;
+        return true;
+    case t85::DT1B: // 14.1.2-14.1.3, p. 107.
+    case t85::DT1A:
+        data[ptr] = x;
+        return true;
+    case t85::PLLCSR:
+    {
+        tiny85_timer1_update();
+        // 12.3.9 (p. 94): PCKE "can be set only if PLLE bit is set" and "if
+        // the PLL has been enabled earlier"; with the PLL as the system clock
+        // PLLE always reads one and LSM cannot be set; bits 6:3 read zero.
+        // PLOCK comes with PLLE (spec Р10).
+        const bool pll_clock = (fuse_lo & 0x0f) == 0x01;
+        const bool plle = (x & t85::PLLE) || pll_clock;
+        const bool pcke = (x & t85::PCKE) && (data[ptr] & t85::PLLE);
+        const bool lsm = (x & t85::LSM) && !pll_clock;
+        data[ptr] = uint8_t((lsm ? t85::LSM : 0) | (pcke ? t85::PCKE : 0) |
+            (plle ? t85::PLLE | t85::PLOCK : 0));
+        return true;
+    }
+    case t85::OCR1A:
+        tiny85_timer1_update();
+        data[ptr] = x;
+        // Normal mode compares with the written value at once; PWM mode
+        // latches it at OCR1C (12.2.2, p. 86).
+        if(!(data[t85::TCCR1] & t85::PWM1A)) s.ocr1a = x;
+        break;
+    case t85::OCR1B:
+        tiny85_timer1_update();
+        data[ptr] = x;
+        if(!(data[t85::GTCCR] & t85::PWM1B)) s.ocr1b = x;
+        break;
+    case t85::OCR1C:
+    case t85::TCNT1:
+        // A TCNT1 write equal to OCR1x is no match: matches come only from
+        // counting (12.3.4-12.3.6, p. 91-92).
+        tiny85_timer1_update();
+        data[ptr] = x;
+        break;
+    case t85::TCCR1:
+        tiny85_timer1_update();
+        data[ptr] = x;
+        if(!(x & t85::PWM1A)) s.ocr1a = data[t85::OCR1A];
+        break;
+    case t85::GTCCR:
+    {
+        tiny85_timer1_update();
+        // FOC1A and FOC1B (12.3.2, p. 90-91) act in normal mode only, by the
+        // COM1x bits in force (COM1B and PWM1B from this write), as a compare
+        // match without the flag, and read zero.
+        auto force = [](bool& oc, uint8_t com) {
+            if(com == 1) oc = !oc;
+            else if(com == 2) oc = false;
+            else if(com == 3) oc = true;
+        };
+        if((x & t85::FOC1A) && !(data[t85::TCCR1] & t85::PWM1A))
+            force(s.oc1a, (data[t85::TCCR1] >> 4) & 3);
+        if((x & t85::FOC1B) && !(x & t85::PWM1B))
+            force(s.oc1b, (x >> 4) & 3);
+        // PSR1 resets the Timer1 prescaler, leaves TCNT1 and reads zero
+        // (p. 91); TSM holds PSR0 only (11.9.1, p. 77). PSR0 as on the
+        // ATtiny13A.
+        if(x & t85::PSR1) s.prescaler = 0;
+        if(x & t85::PSR0) tiny_timer_prescaler_cycle = 0;
+        data[ptr] = x & tiny().gtccr_mask;
+        if(!(x & t85::PWM1B)) s.ocr1b = data[t85::OCR1B];
+        break;
+    }
+    default:
+        return false;
+    }
+    tiny85_timer1_schedule();
+    return true;
+}
+
+// Timer1's level on port B pin `gpio` ahead of the dead time generator, or
+// -1 when Timer1 does not drive the pin: OC1A on PB1 and OC1B on PB4 when
+// COM1x is not 00, their inverses on PB0 and PB3 with COM1x = 01 in PWM mode
+// only (Tables 12-1 and 12-4 to 12-6, p. 86-90; Tables 10-4 and 10-5,
+// p. 63). The pin needs its DDRB bit (12.3.1, p. 89), checked by the caller.
+int atmega32u4_t::tiny85_timer1_output(unsigned gpio) const
+{
+    const uint8_t tccr1 = data[t85::TCCR1], gtccr = data[t85::GTCCR];
+    switch(gpio)
+    {
+    case 0: return (tccr1 & 0x70) == 0x50 ? !tiny85_t1.oc1a : -1;
+    case 1: return (tccr1 & 0x30) ? tiny85_t1.oc1a : -1;
+    case 3: return (gtccr & 0x70) == 0x50 ? !tiny85_t1.oc1b : -1;
+    case 4: return (gtccr & 0x30) ? tiny85_t1.oc1b : -1;
+    default: return -1;
+    }
+}
+
+// The frequency and duty Timer1 gives pin `gpio`, zero frequency when it does
+// not drive the pin or holds it at a level. The dead time generator (14,
+// p. 105-107) delays the rise of OC1x by DT1xH and of its inverse by DT1xL
+// clocks of the dead time prescaler, which divides the Timer1 clock ahead of
+// CS1 (CK or PCK) by 1, 2, 4 or 8: each arm's duty is shorter by its delay,
+// not below zero (spec Р9).
+atmega32u4_t::tiny85_pwm_t atmega32u4_t::tiny85_timer1_pwm(unsigned gpio) const
+{
+    if(tiny85_timer1_output(gpio) < 0) return {};
+    const uint8_t tccr1 = data[t85::TCCR1], gtccr = data[t85::GTCCR];
+    const uint8_t pllcsr = data[t85::PLLCSR];
+    const uint32_t cs = tccr1 & 0x0f;
+    // A stopped, frozen or unclocked Timer1 holds its outputs.
+    if(!cs || (data[t85::PRR] & t85::PRTIM1) || (sleep328p && sleep328p_mode != 0)) return {};
+    const bool async = (pllcsr & t85::PCKE) != 0;
+    if(async && !(pllcsr & t85::PLLE)) return {};
+    const double t1ck = async ? double((pllcsr & t85::LSM) ? t85::PCK_LSM_HZ : t85::PCK_HZ) :
+        double(source_clock_hz()) / clock_divider();
+    const double n = double(1u << (cs - 1));
+    const bool b = gpio == 3 || gpio == 4, inverted = gpio == 0 || gpio == 3;
+    const uint8_t control = b ? gtccr : tccr1;
+    const uint8_t com = (control >> 4) & 3;
+    const uint8_t top = data[t85::OCR1C];
+    const uint8_t ocr = b ? tiny85_t1.ocr1b : tiny85_t1.ocr1a;
+    const bool clears = (tccr1 & (t85::PWM1A | t85::CTC1)) || (gtccr & t85::PWM1B);
+    const double period = clears ? top + 1.0 : 256.0; // timer clocks
+    if(!(control & 0x40))
+    {
+        // Normal mode: toggling on the one match of each counter period is a
+        // square wave; clear and set leave a level.
+        if(com != 1 || (clears && ocr > top)) return {};
+        return {t1ck / (2.0 * n * period), 0.5};
+    }
+    // Table 12-2 (p. 87): OCR1x = 0x00 or OCR1C holds the level; above OCR1C
+    // there is no match.
+    if(ocr == 0 || ocr >= top) return {};
+    const double high = (com == 3 ? period - ocr : double(ocr)) * n; // T1CK clocks
+    const uint8_t dt = data[b ? t85::DT1B : t85::DT1A];
+    const double unit = double(1u << (data[t85::DTPS1] & 3));
+    const double pulse = inverted ? period * n - high - (dt & 15) * unit : high - (dt >> 4) * unit;
+    return {t1ck / (n * period), std::max(0.0, pulse) / (n * period)};
+}
 
 }

@@ -315,6 +315,7 @@ void atmega32u4_t::soft_reset(bool power_on)
         watchdog_next_cycle = cycle_count +
             (watchdog_divider + clock_divider() - 1) / clock_divider();
         peripheral_queue.schedule(watchdog_next_cycle, PQ_WATCHDOG);
+        if(is_tiny85()) tiny85_timer1_reset();
         if(jumperly_reset) jumperly_reset(*this);
         return;
     }

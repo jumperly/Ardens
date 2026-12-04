@@ -183,8 +183,10 @@ void atmega32u4_t::st_handle_clkpr(atmega32u4_t& c, uint16_t p, uint8_t x)
         else if(unlocked)
         {
             // The watchdog runs from its own 128 kHz oscillator: account the
-            // elapsed CPU cycles at the old prescaler before switching.
+            // elapsed CPU cycles at the old prescaler before switching. So
+            // does Timer1 on the PCK clock domain (absim_tiny85.hpp).
             c.update_watchdog();
+            if(c.is_tiny85()) c.tiny85_timer1_update();
             c.data[p] = x & 0x0f;
             c.clkpr_unlock_until = 0;
             c.watchdog_next_cycle = c.cycle_count +
@@ -1036,7 +1038,8 @@ ARDENS_FORCEINLINE void atmega32u4_t::check_all_interrupts()
         uint8_t int0 = gifr & 0x40;
         if(!(data[t.mcucr] & 3) && !(tiny_pad_levels & t.int0_bit)) int0 = 0x40;
         auto& tifr = data[t.tifr];
-        const uint8_t timer0 = tifr & data[t.timsk] & (t.tov0 | t.ocf0a | t.ocf0b);
+        // Timer0 and, on the ATtiny85, Timer1 flags with their enables.
+        const uint8_t timers = tifr & data[t.timsk] & t.timer_flags;
         auto& acsr = data[t.acsr];
         auto& wdtcr = data[t.wdtcr];
         auto& adcsra = data[t.adcsra];
@@ -1047,7 +1050,7 @@ ARDENS_FORCEINLINE void atmega32u4_t::check_all_interrupts()
         const bool wdt_on = (wdtcr & 0xc0) == 0xc0;
         const bool adc_on = (adcsra & 0x18) == 0x18;
         // Nothing requested: the common case, checked every cycle.
-        if(!(int0_on | pcint0_on | ee_rdy_on | ana_comp_on | wdt_on | adc_on | (timer0 != 0)))
+        if(!(int0_on | pcint0_on | ee_rdy_on | ana_comp_on | wdt_on | adc_on | (timers != 0)))
             return;
 
         uint32_t pending = 0;
@@ -1056,13 +1059,17 @@ ARDENS_FORCEINLINE void atmega32u4_t::check_all_interrupts()
         };
         request(t.int0_vect, int0_on);
         request(t.pcint0_vect, pcint0_on);
-        request(t.tim0_ovf_vect, (timer0 & t.tov0) != 0);
+        request(t.tim0_ovf_vect, (timers & t.tov0) != 0);
         request(t.ee_rdy_vect, ee_rdy_on);
         request(t.ana_comp_vect, ana_comp_on);
-        request(t.tim0_compa_vect, (timer0 & t.ocf0a) != 0);
-        request(t.tim0_compb_vect, (timer0 & t.ocf0b) != 0);
+        request(t.tim0_compa_vect, (timers & t.ocf0a) != 0);
+        request(t.tim0_compb_vect, (timers & t.ocf0b) != 0);
         request(t.wdt_vect, wdt_on);
         request(t.adc_vect, adc_on);
+        // Timer1 (2586Q Table 9-1, p. 48); the bits are 0 on the ATtiny13A.
+        request(t.tim1_compa_vect, (timers & t.ocf1a) != 0);
+        request(t.tim1_ovf_vect, (timers & t.tov1) != 0);
+        request(t.tim1_compb_vect, (timers & t.ocf1b) != 0);
 
         auto serve = [&](uint8_t vector) {
             if(vector == t.int0_vect) return check_interrupt(vector, int0, gifr);
@@ -1088,6 +1095,10 @@ ARDENS_FORCEINLINE void atmega32u4_t::check_all_interrupts()
                 return true;
             }
             if(vector == t.adc_vect) return check_interrupt(vector, 0x10, adcsra);
+            // Entering a Timer1 vector clears its flag (2586Q 12.3.8, p. 93).
+            if(vector == t.tim1_compa_vect) return check_interrupt(vector, t.ocf1a, tifr);
+            if(vector == t.tim1_ovf_vect) return check_interrupt(vector, t.tov1, tifr);
+            if(vector == t.tim1_compb_vect) return check_interrupt(vector, t.ocf1b, tifr);
             // Every requested vector is one of the sources above; a vector
             // added to the requests needs its own case here.
             assert(false);
@@ -1551,7 +1562,11 @@ ARDENS_FORCEINLINE uint32_t atmega32u4_t::advance_cycle()
     if(!is_tiny() && (~prev_sreg & sreg & reg::bit::SREG::I))
         peripheral_queue.schedule(cycle_count + 1, PQ_INTERRUPT);
 
-    if(is_tiny()) update_tiny_timer(cycles);
+    if(is_tiny())
+    {
+        update_tiny_timer(cycles);
+        if(is_tiny85()) tiny85_timer1_update();
+    }
 
     if(is_32u4()) update_sound();
 
@@ -1563,6 +1578,7 @@ void atmega32u4_t::update_all()
     if(is_tiny())
     {
         update_tiny_timer(0);
+        if(is_tiny85()) tiny85_timer1_update();
         return;
     }
     update_sync_timers();
