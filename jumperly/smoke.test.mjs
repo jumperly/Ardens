@@ -596,8 +596,8 @@ test('ATtiny13A detects a masked pin change and enters PCINT vector 2', async ()
 });
 
 // ATtiny13A I/O space addresses (DS40002307A register summary).
-const T13 = { ADCSRB: 0x03, TCCR0A: 0x2f, PINB: 0x16, DDRB: 0x17, PORTB: 0x18, PCMSK: 0x15, WDTCR: 0x21,
-  TCNT0: 0x32, TCCR0B: 0x33, MCUSR: 0x34, OCR0A: 0x36, TIFR0: 0x38 };
+const T13 = { ADCSRB: 0x03, DIDR0: 0x14, TCCR0A: 0x2f, PINB: 0x16, DDRB: 0x17, PORTB: 0x18, PCMSK: 0x15,
+  WDTCR: 0x21, TCNT0: 0x32, TCCR0B: 0x33, MCUSR: 0x34, OCR0A: 0x36, TIFR0: 0x38 };
 const ldi = (d, k) => 0xe000 | ((k & 0xf0) << 4) | ((d - 16) << 4) | (k & 0x0f);
 const out = (io, r) => 0xb800 | ((io & 0x30) << 5) | (r << 4) | (io & 0x0f);
 const inp = (d, io) => 0xb000 | ((io & 0x30) << 5) | (d << 4) | (io & 0x0f);
@@ -651,6 +651,16 @@ test('ATtiny13A SBI and CBI change only the addressed bit of any I/O register', 
     assert.equal(e.avr_data_read(a, 0x37), 0x0d);
     assert.equal(e.avr_data_read(a, 0x35), 0x19);
     assert.equal(e.avr_data_read(a, 0x23), 0x03);
+  });
+});
+
+test('ATtiny13A DIDR0 keeps ADC0D and ADC2D', async () => {
+  // DS40002307A 13.2.3 (p. 87) and 14.12.5 (p. 101): bits 5:0 - ADC0D, ADC2D, ADC3D, ADC1D, AIN1D,
+  // AIN0D - are R/W, bits 7:6 are reserved and read zero. avr-libc iotn13a.h agrees: ADC2D is bit 4,
+  // ADC0D bit 5.
+  await withTiny([ldi(16, 0xff), out(T13.DIDR0, 16), inp(17, T13.DIDR0), LOOP], (e, a) => {
+    settle(e, a);
+    assert.equal(e.avr_data_read(a, 17), 0x3f);
   });
 });
 

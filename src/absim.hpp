@@ -475,7 +475,8 @@ constexpr tiny_regs_t tiny13a_regs()
     r.prtim0 = 0x02; r.pradc = 0x01;
     r.int0_bit = 0x02; // PB1
     r.mux_mask = 0x03;
-    r.admux_mask = 0x63; r.didr0_mask = 0x0f; r.prr_mask = 0x03;
+    // DIDR0 bits 5:0 (ADC0D, ADC2D, ADC3D, ADC1D, AIN1D, AIN0D): 13.2.3, p. 87.
+    r.admux_mask = 0x63; r.didr0_mask = 0x3f; r.prr_mask = 0x03;
     r.gtccr_mask = 0x80; r.osccal_mask = 0x7f; r.mcucr_mask = 0x7b;
     r.timsk_mask = 0x0e; r.spmcsr_mask = 0x1f;
     r.sph_mask = 0; // No SPH.
