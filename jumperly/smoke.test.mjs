@@ -2026,6 +2026,24 @@ test('ATtiny85 low fuse 0xF1: the CPU runs from the PLL at 16 MHz; PLLE reads on
   }, undefined, 0xf1);
 });
 
+test('ATtiny85 low fuse 0xF1: OSCCAL reads back but does not move the 16 MHz clock or PCK in the model', async () => {
+  // On the chip the PLL locks to the RC oscillator, so OSCCAL shifts the system clock and PCK alike
+  // (6.1.5, p. 24); the model keeps 16 MHz and 64 MHz exact whatever OSCCAL (facts 12.1, spec Р26).
+  // CAL7:0 read back as written (6.5.1, p. 31). CS1 = 0001 on PCK: 4 counts a CPU clock, 8 between
+  // two reads two clocks apart, at OSCCAL 0xFF and 0x00 alike.
+  await withTiny85([
+    ...setIo(T85.PLLCSR, T1.PCKE), ...setIo(T85.TCCR1, 1),
+    ...setIo(T85.OSCCAL, 0xff), inp(1, T85.OSCCAL), inp(6, T85.TCNT1), NOP, inp(7, T85.TCNT1),
+    ...setIo(T85.OSCCAL, 0x00), inp(2, T85.OSCCAL), inp(8, T85.TCNT1), NOP, inp(9, T85.TCNT1), LOOP,
+  ], (e, a) => {
+    runClocks(e, a, 200);
+    assert.equal(e.avr_clock_hz(a), 16000000);
+    assert.deepEqual([1, 2].map((r) => e.avr_data_read(a, r)), [0xff, 0x00]);
+    assert.equal((e.avr_data_read(a, 7) - e.avr_data_read(a, 6)) & 0xff, 8);
+    assert.equal((e.avr_data_read(a, 9) - e.avr_data_read(a, 8)) & 0xff, 8);
+  }, undefined, 0xf1);
+});
+
 test('ATtiny85 low fuse 0xF1: the watchdog keeps its 128 kHz time at the 16 MHz PLL clock', async () => {
   // 2586Q 8.4 (p. 42): the watchdog counts its own 128 kHz oscillator; WDP = 0 is 2K cycles, 16 ms
   // (Table 8-3, p. 46): 256000 cycles of the 16 MHz source, within one CPU clock.
