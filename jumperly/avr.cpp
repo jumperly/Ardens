@@ -91,6 +91,9 @@ struct Avr {
     uint32_t twi_host_generation = 0;
     uint32_t twi_host_op = 0, twi_host_arg = 0;
     uint32_t spi_master_abort_epoch = 0;
+    // Resets of a tiny chip (power-on, external, watchdog, brown-out), for the
+    // host: it lets go of what the firmware had open on the pins.
+    uint32_t reset_count = 0;
     explicit Avr(avr_device_t device = avr_device_t::atmega32u4) {
         cpu.device = device;
         inputs.fill(2);
@@ -129,13 +132,8 @@ struct Avr {
         cpu.jumperly_i2c = [](atmega32u4_t& c, uint32_t, uint32_t) {
             return static_cast<Avr*>(c.jumperly_owner)->take_result(I2C);
         };
-        cpu.jumperly_adc = [](atmega32u4_t& c, uint32_t mux, uint32_t reference) {
-            auto& a = *static_cast<Avr*>(c.jumperly_owner);
-            if(c.is_tiny13a() && mux < 4 && a.analog_mv[mux] >= 0) {
-                const int32_t ref_mv = reference ? 1100 : 5000;
-                return uint16_t(std::clamp((a.analog_mv[mux] * 1023 + ref_mv / 2) / ref_mv, 0, 1023));
-            }
-            return uint16_t(a.take_result(ADC));
+        cpu.jumperly_adc = [](atmega32u4_t& c, uint32_t, uint32_t) {
+            return uint16_t(static_cast<Avr*>(c.jumperly_owner)->take_result(ADC));
         };
         cpu.jumperly_gate = [](atmega32u4_t& c, pqueue_type type) {
             return static_cast<Avr*>(c.jumperly_owner)->gate(type);
@@ -264,12 +262,10 @@ struct Avr {
         } else if(type == PQ_ADC && cpu.is_tiny() && cpu.tiny_adc_busy &&
             !(cpu.data[cpu.tiny().prr] & cpu.tiny().pradc) &&
             !cpu.tiny_adc_sampled && ready != ADC) {
-            // Every ATtiny85 conversion asks the host, which resolves the
-            // references, differential pairs and internal channels.
-            if(cpu.is_tiny85())
-                request(ADC, cpu.tiny85_adc_request_mux(), cpu.tiny85_adc_request_refs());
-            else if(cpu.tiny_adc_mux >= analog_mv.size() || analog_mv[cpu.tiny_adc_mux] < 0)
-                request(ADC, cpu.tiny_adc_mux, (cpu.tiny_adc_admux >> 6) & 1);
+            // Every tiny conversion asks the host, which resolves the
+            // references (VCC is the board's supply), differential pairs and
+            // internal channels.
+            request(ADC, cpu.tiny_adc_request_mux(), cpu.tiny_adc_request_refs());
         } else if(type == PQ_ADC && cpu.adc_busy && ready != ADC) {
             if(!cpu.adc328p_sampled)
                 request(ADC, cpu.adc_latched_mux, cpu.adc328p_admux >> 6);
@@ -330,7 +326,7 @@ struct Avr {
             // A T0 level that held through the reset is no edge (2586Q
             // 11.3.3, p. 67: a stable T0 gives no false clock pulse).
             cpu.tiny_t0_sync = (cpu.tiny_pad_levels & t.t0_bit) ? 7 : 0;
-            (void)notify_host;
+            if(notify_host) ++reset_count;
             return;
         }
         ++spi_master_abort_epoch;
@@ -1279,12 +1275,12 @@ struct Avr {
             pwm(9),pwm(10),pwm(11),pwm(12),pwm(13),pwm(44),pwm(45),pwm(46)};
         return {pwm(3),pwm(5),pwm(6),pwm(9),pwm(10),pwm(11),pwm(13)};
     }
-    // ATtiny85 comparator inputs from the board's analog inputs (4 AIN0, 5
-    // AIN1, 0-3 ADC0-ADC3 for ACME); the comparison is the core's.
-    void refresh_tiny85_comparator() {
-        if(!cpu.is_tiny85()) return;
-        cpu.tiny85_comparator_update(analog_mv[t85::AIN0_INPUT],
-            analog_mv[cpu.tiny85_comparator_negative()]);
+    // Tiny comparator inputs from the board's analog inputs (4 AIN0, 5 AIN1,
+    // 0-3 ADC0-ADC3 for ACME); the comparison is the core's.
+    void refresh_tiny_comparator() {
+        if(!cpu.is_tiny()) return;
+        cpu.tiny_comparator_update(analog_mv[t85::AIN0_INPUT],
+            analog_mv[cpu.tiny_comparator_negative()]);
     }
     // ATtiny85 USI pad edges at the instruction boundary (absim_tiny85.hpp),
     // after the inputs the host set since the last one. A change the USI sees
@@ -1566,7 +1562,7 @@ struct Avr {
         while(!halted && oscillator_cycles - start < budget) {
             refresh_tiny_inputs();
             refresh_tiny85_usi();
-            refresh_tiny85_comparator();
+            refresh_tiny_comparator();
             const uint64_t previous = cpu.cycle_count;
             const uint32_t divider = cpu.clock_divider();
             cpu.advance_cycle();
@@ -1580,7 +1576,7 @@ struct Avr {
             if(pending != NONE || !cpu.advance_peripherals()) break;
             refresh_tiny_inputs();
             refresh_tiny85_usi();
-            refresh_tiny85_comparator();
+            refresh_tiny_comparator();
             if(before != outputs() || pwm_before != pwms()) break;
         }
         return uint32_t(oscillator_cycles - start);
@@ -1702,6 +1698,7 @@ int32_t avr_spi_slave_begin(Avr* a, uint32_t byte) { return a->spi_slave_begin(u
 void avr_spi_slave_complete(Avr* a) { a->spi_slave_complete(); }
 void avr_spi_slave_cancel(Avr* a) { a->cpu.spi_slave_busy = false; }
 uint32_t avr_spi_master_abort_epoch(Avr* a) { return a->spi_master_abort_epoch; }
+uint32_t avr_reset_count(Avr* a) { return a->reset_count; }
 uint32_t avr_twi_slave_claims(Avr* a, uint32_t address, uint32_t read) {
     auto& c = a->cpu;
     if(c.is_tiny()) return 0;
@@ -1738,7 +1735,7 @@ void avr_twi_host_abort(Avr* a) {
     a->cpu.jumperly_twi_host_detached = false;
 }
 void avr_analog_input(Avr* a, uint32_t channel, int32_t millivolts) {
-    if(channel < (a->cpu.is_tiny13a() ? 4u : a->analog_mv.size()))
+    if(channel < (a->cpu.is_tiny() ? 6u : a->analog_mv.size()))
         a->analog_mv[channel] = std::clamp(millivolts, -1, 20000);
 }
 int avr_uart_take(Avr* a, uint32_t port) {

@@ -281,9 +281,6 @@ void atmega32u4_t::soft_reset(bool power_on)
         tiny_adc_low_read = false;
         tiny_adc_mux = tiny_adc_admux = 0;
         tiny_adc_sample = 0;
-        tiny_adc_pending_result = 0;
-        tiny_adc_result_pending = false;
-        tiny_adc_pending_left_adjust = false;
         tiny_adc_sample_cycle = tiny_adc_end_cycle = 0;
         adc_busy = false;
 
@@ -315,10 +312,10 @@ void atmega32u4_t::soft_reset(bool power_on)
         watchdog_next_cycle = cycle_count +
             (watchdog_divider + clock_divider() - 1) / clock_divider();
         peripheral_queue.schedule(watchdog_next_cycle, PQ_WATCHDOG);
+        tiny_analog_reset();
         if(is_tiny85())
         {
             tiny85_timer1_reset();
-            tiny85_analog_reset();
             tiny85_usi_reset();
         }
         if(jumperly_reset) jumperly_reset(*this);

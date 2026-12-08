@@ -439,6 +439,11 @@ struct tiny_regs_t
     uint8_t t0_bit;
     // MUX bits in ADMUX.
     uint8_t mux_mask;
+    // Reference selection bits in ADMUX whose change makes the next conversion
+    // take 25 ADC clocks; 0 on a chip whose datasheet has no such rule.
+    uint8_t refs_restart_mask;
+    // Implemented ADCSRB bits; the rest read zero.
+    uint8_t adcsrb_mask;
     // Implemented bits of registers whose layout differs; the rest read zero.
     uint8_t admux_mask, didr0_mask, prr_mask, gtccr_mask, osccal_mask,
         mcucr_mask, timsk_mask, spmcsr_mask;
@@ -494,8 +499,11 @@ constexpr tiny_regs_t tiny13a_regs()
     r.timer_flags = 0x0e;
     r.prtim0 = 0x02; r.pradc = 0x01;
     r.int0_bit = 0x02; // PB1
-    r.t0_bit = 0; // T0 (PB2) is not modelled on this profile.
-    r.mux_mask = 0x03;
+    r.t0_bit = 0x04; // PB2 (12.3)
+    r.mux_mask = 0x03; // MUX1:0 (14.12.1)
+    // 14.12.1 describes REFS0 without a longer conversion after its change.
+    r.refs_restart_mask = 0;
+    r.adcsrb_mask = 0x47; // ACME and ADTS2:0 (14.12.4)
     // DIDR0 bits 5:0 (ADC0D, ADC2D, ADC3D, ADC1D, AIN1D, AIN0D): 13.2.3, p. 87.
     r.admux_mask = 0x63; r.didr0_mask = 0x3f; r.prr_mask = 0x03;
     r.gtccr_mask = 0x80; r.osccal_mask = 0x7f; r.mcucr_mask = 0x7b;
@@ -545,6 +553,8 @@ constexpr tiny_regs_t tiny85_regs()
     r.int0_bit = 0x04; // PB2 (Table 10-3, p. 60)
     r.t0_bit = 0x04; // PB2 (Table 10-3, p. 60; 11.3.3, p. 67)
     r.mux_mask = 0x0f; // MUX3:0 (17.13.1, p. 134)
+    r.refs_restart_mask = 0xd0; // REFS1, REFS0 and REFS2 (17.13.1, p. 134)
+    r.adcsrb_mask = 0xe7; // BIN, ACME, IPR and ADTS2:0; bits 4:3 read zero (17.13.4, p. 138)
     r.admux_mask = 0xff; r.didr0_mask = 0x3f; r.prr_mask = 0x0f;
     // GTCCR (12.3.2, p. 90-91): TSM, PWM1B and COM1B1:0 are stored; FOC1B,
     // FOC1A and PSR1 read zero. PSR0 is handled as on the ATtiny13A.
@@ -827,24 +837,10 @@ struct atmega32u4_t
                 return tiny85_usi_status(); // USIDC follows the SDA pin (absim_tiny85.hpp).
             if(ptr == t.adch)
             {
-                uint8_t value = data[ptr];
+                // The ADCH read lets the next result into the data registers
+                // (DS40002307A 14.3; 2586Q 17.3, p. 124).
                 tiny_adc_low_read = false;
-                if(tiny_adc_result_pending)
-                {
-                    if(tiny_adc_pending_left_adjust)
-                    {
-                        data[t.adcl] = uint8_t(((tiny_adc_pending_result >> 8) & 3) << 6);
-                        data[t.adch] = uint8_t(tiny_adc_pending_result >> 2);
-                    }
-                    else
-                    {
-                        data[t.adcl] = uint8_t(tiny_adc_pending_result);
-                        data[t.adch] = uint8_t(tiny_adc_pending_result >> 8);
-                    }
-                    tiny_adc_result_pending = false;
-                    tiny_adc_pending_left_adjust = false;
-                }
-                return value;
+                return data[ptr];
             }
         }
         if(ptr < ld_handlers.size())
@@ -888,8 +884,9 @@ struct atmega32u4_t
                 if(!(old & 0x80) && (value & 0x80))
                 {
                     tiny_adc_first = true;
-                    // The ATtiny85 prescaler counts from ADEN (2586Q 17.5, p. 125).
-                    if(is_tiny85()) tiny85_analog.clock_origin = cycle_count;
+                    // The prescaler counts from ADEN (DS40002307A 14.4; 2586Q
+                    // 17.5, p. 125).
+                    tiny_analog.clock_origin = cycle_count;
                 }
                 if(!(value & 0x80))
                 {
@@ -900,26 +897,19 @@ struct atmega32u4_t
                 data[ptr] = value;
                 if((value & 0x80) && (x & 0x40) && !(old & 0x40))
                     start_tiny_adc();
-                if(is_tiny85()) tiny85_adc_poll_trigger();
+                tiny_adc_poll_trigger();
                 return;
             }
             // ATtiny85 Timer1, PLL and dead time registers, the ADC and
-            // comparator registers with ATtiny85 behaviour, and the USI
+            // comparator registers of both chips, and the ATtiny85 USI
             // (absim_tiny85.hpp).
             if(ptr >= t.timer1_first && ptr <= t.timer1_last && st_tiny85_timer1(ptr, x))
                 return;
-            if(is_tiny85() && st_tiny85_analog(ptr, x))
+            if(st_tiny_analog(ptr, x))
                 return;
             if(is_tiny85() && st_tiny85_usi(ptr, x, 0xff))
                 return;
-            if(ptr == t.admux) x &= t.admux_mask;
-            else if(ptr == t.acsr) // ACO is read-only and ACI is write-one-to-clear.
-            {
-                const uint8_t old = data[ptr];
-                data[ptr] = (x & 0xcb) | (old & 0x20) | ((x & 0x10) ? 0 : old & 0x10);
-                return;
-            }
-            else if(ptr == t.didr0) x &= t.didr0_mask;
+            if(ptr == t.didr0) x &= t.didr0_mask;
             else if(ptr == t.pcmsk) x &= 0x3f;
             else if(ptr == t.pinb) // PINB toggles PORTB.
             {
@@ -989,8 +979,8 @@ struct atmega32u4_t
             else if(ptr == t.tifr || ptr == t.gifr) // Write-one-to-clear.
             {
                 data[ptr] &= ~x;
-                // A cleared ATtiny85 trigger flag can rise again in this step.
-                if(is_tiny85()) tiny85_adc_poll_trigger();
+                // A cleared trigger flag can rise again in this step.
+                tiny_adc_poll_trigger();
                 return;
             }
             else if(ptr == t.timsk) x &= t.timsk_mask;
@@ -1330,9 +1320,9 @@ struct atmega32u4_t
     bool st_tiny85_timer1(uint16_t ptr, uint8_t x);
     int tiny85_timer1_output(unsigned gpio) const;
     tiny85_pwm_t tiny85_timer1_pwm(unsigned gpio) const;
-    // ATtiny85 ADC and analog comparator (2586Q 16, 17) beyond the shared
-    // tiny conversion engine; absim_tiny85.hpp.
-    struct tiny85_analog_t
+    // ADC and analog comparator of both tiny chips (DS40002307A 13, 14;
+    // 2586Q 16, 17) beyond the conversion engine; absim_tiny85.hpp.
+    struct tiny_analog_t
     {
         uint64_t clock_origin; // CPU cycle the ADC prescaler counts from (ADEN, trigger)
         uint16_t result;       // conversion result the data registers present
@@ -1340,17 +1330,17 @@ struct atmega32u4_t
         bool refs_changed;     // REFS written: the next conversion takes 25 ADC clocks
         bool aco_valid;        // ACO holds a comparison made since the reset
     };
-    tiny85_analog_t tiny85_analog{};
-    void tiny85_analog_reset();
-    void tiny85_adc_show();
-    uint32_t tiny85_adc_request_mux() const;
-    uint32_t tiny85_adc_request_refs() const;
-    bool st_tiny85_analog(uint16_t ptr, uint8_t x);
-    bool tiny85_adc_trigger_level() const;
-    void tiny85_adc_poll_trigger();
-    bool tiny85_comparator_active() const;
-    unsigned tiny85_comparator_negative() const;
-    void tiny85_comparator_update(int32_t ain0_mv, int32_t negative_mv);
+    tiny_analog_t tiny_analog{};
+    void tiny_analog_reset();
+    void tiny_adc_show();
+    uint32_t tiny_adc_request_mux() const;
+    uint32_t tiny_adc_request_refs() const;
+    bool st_tiny_analog(uint16_t ptr, uint8_t x);
+    bool tiny_adc_trigger_level() const;
+    void tiny_adc_poll_trigger();
+    bool tiny_comparator_active() const;
+    unsigned tiny_comparator_negative() const;
+    void tiny_comparator_update(int32_t ain0_mv, int32_t negative_mv);
     // ATtiny85 USI at pin level (2586Q 15); absim_tiny85.hpp.
     struct tiny85_usi_t
     {
@@ -1675,9 +1665,6 @@ struct atmega32u4_t
     uint8_t tiny_adc_mux = 0;
     uint8_t tiny_adc_admux = 0;
     uint16_t tiny_adc_sample = 0;
-    uint16_t tiny_adc_pending_result = 0;
-    bool tiny_adc_result_pending = false;
-    bool tiny_adc_pending_left_adjust = false;
     uint64_t tiny_adc_sample_cycle = 0;
     uint64_t tiny_adc_end_cycle = 0;
     // `triggered`: an auto trigger edge; `continuous`: free running, right
