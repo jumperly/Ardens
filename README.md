@@ -1,3 +1,15 @@
+> **Jumperly fork.** This repository is the fork of
+> [tiberiusbrown/Ardens](https://github.com/tiberiusbrown/Ardens) whose AVR core runs the Arduino
+> boards (UNO, Nano, Mega 2560, Leonardo) and the ATtiny chips of [Jumperly](https://jumperly.dev).
+>
+> Jumperly is an online circuit simulator for ESP32, Arduino and Raspberry Pi Pico: you wire a
+> board to parts on a canvas, write an Arduino sketch, a build server compiles it and the firmware
+> runs in the browser tab. This emulator, built to WebAssembly, is one of the cores that run the
+> firmware; the circuit editor, the parts and the build server are not in this repository.
+>
+> The branches and patches of the fork are listed in [UPSTREAM.md](UPSTREAM.md).
+> The rest of this file is the upstream README.
+
 # Ardens
 
 Ardens is an [Arduboy](https://www.arduboy.com/) simulator, player, profiler, and debugger. It runs Arduboy games on desktop and in the browser, with extra tooling for inspecting CPU state, display state, EEPROM, FX flash, serial output, sound, source symbols, and performance hotspots.
