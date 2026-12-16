@@ -107,14 +107,22 @@ struct Avr {
         cpu.fuse_ext = cpu.is_32u4() ? 0xcb : 0xfd;
         cpu.lock = 0xff;
         if(cpu.is_tiny13a()) {
-            cpu.fuse_lo = 0x6a;
+            // Factory 0x6A with EESAVE (bit 6) programmed: MicroCore 2.5.2's
+            // default "EEPROM retained" (boards.txt `13.menu.eeprom.keep`,
+            // `eesave_bit=0`) in the 1.2 MHz low fuse `0b0{eesave_bit}101010`
+            // its every upload writes.
+            cpu.fuse_lo = 0x2a;
             cpu.fuse_hi = 0xff;
             cpu.fuse_ext = 0xff;
         }
         if(cpu.is_tiny85()) {
-            // Factory fuses, 2586Q Tables 20-3 to 20-5 (p. 148-149).
+            // Factory fuses, 2586Q Tables 20-3 to 20-5 (p. 148-149), with
+            // EESAVE (high fuse bit 3) programmed as ATTinyCore 1.5.2's "Burn
+            // Bootloader" writes it for the default "EEPROM retained" and
+            // B.O.D. disabled (boards.txt `attinyx5.bootloader.high_fuses=
+            // 0b1101{eesave_bit}{bod_bits}`, `eesave_bit=0`, `bod_bits=111`).
             cpu.fuse_lo = 0x62;
-            cpu.fuse_hi = 0xdf;
+            cpu.fuse_hi = 0xd7;
             cpu.fuse_ext = 0xff;
         }
         cpu.prog.fill(0xff);
@@ -1643,6 +1651,55 @@ double avr_instructions(Avr* a) { return double(a->cpu.jumperly_instructions); }
 uint32_t avr_program_size(Avr* a) { return uint32_t(a->cpu.program_size()); }
 uint32_t avr_data_size(Avr* a) { return uint32_t(a->cpu.data_size()); }
 uint32_t avr_eeprom_size(Avr* a) { return uint32_t(a->cpu.eeprom_size()); }
+// The EEPROM as the host keeps it between runs (the chip's EEPROM keeps its
+// contents without power; a bootloader or an ISP upload with EESAVE leaves it).
+// avr_eeprom_read copies the chip's whole EEPROM into `out` and returns its
+// size, 0 when `capacity` is smaller. avr_eeprom_write takes a whole EEPROM
+// image of exactly the chip's size (0 otherwise) and clears the changed flag;
+// a write the guest started and has not finished goes on over it. A byte the
+// guest programs sets the flag; avr_eeprom_take_changed returns it and clears
+// it.
+uint32_t avr_eeprom_read(Avr* a, uint8_t* out, uint32_t capacity) {
+    uint32_t size = uint32_t(a->cpu.eeprom_size());
+    if(capacity < size) return 0;
+    std::memcpy(out, a->cpu.eeprom.data(), size);
+    return size;
+}
+uint32_t avr_eeprom_write(Avr* a, uint8_t const* data, uint32_t len) {
+    if(len != uint32_t(a->cpu.eeprom_size())) return 0;
+    std::memcpy(a->cpu.eeprom.data(), data, len);
+    a->cpu.eeprom_dirty = false;
+    return 1;
+}
+uint32_t avr_eeprom_take_changed(Avr* a) {
+    bool changed = a->cpu.eeprom_dirty;
+    a->cpu.eeprom_dirty = false;
+    return changed ? 1u : 0u;
+}
+// avr_eeprom_finish_write completes a byte the guest started to program and
+// the chip has not finished yet (an ATmega write takes 1.8 or 3.4 ms), as its
+// self-timed programming does: the host calls it when a run ends, so a Reset
+// or a Stop right after EEPROM.write() keeps the byte. It sets the changed
+// flag and returns 1 when it completed a write, 0 without one.
+uint32_t avr_eeprom_finish_write(Avr* a) {
+    auto& c = a->cpu;
+    if(c.is_tiny()) {
+        if(!c.tiny_eeprom_write_pending) return 0;
+        c.tiny_eeprom_done_cycle = c.cycle_count;
+        c.update_tiny_eeprom();
+        return 1;
+    }
+    if(c.eeprom_program_cycles == 0) return 0;
+    c.eeprom_program_cycles = 0;
+    c.data[reg::addr::EECR] &= uint8_t(~reg::bit::EECR::EEPE);
+    c.eeprom_write_addr &= uint32_t(c.eeprom_size() - 1);
+    c.eeprom[c.eeprom_write_addr] = uint8_t(c.eeprom_write_data);
+    c.eeprom_busy = c.eeprom_clear_eempe_cycles != 0;
+    c.eeprom_modified = true;
+    c.eeprom_dirty = true;
+    c.eeprom_modified_bytes.set(c.eeprom_write_addr);
+    return 1;
+}
 uint32_t avr_fuse_low(Avr* a) { return a->cpu.fuse_lo; }
 // The ATtiny85's low fuse as ATTinyCore 1.5.2's "Burn Bootloader" programs it
 // for its clock menu (boards.txt:345-352, 377-380): 0x62 the factory 1 MHz

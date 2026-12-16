@@ -82,7 +82,8 @@ test('standalone ABI runs the ATtiny13A AVR25 profile with its factory clock', a
     assert.equal(e.avr_program_size(a), 1024);
     assert.equal(e.avr_data_size(a), 0xa0);
     assert.equal(e.avr_eeprom_size(a), 64);
-    assert.equal(e.avr_fuse_low(a), 0x6a);
+    // Factory 0x6A with EESAVE programmed (MicroCore "EEPROM retained": see avr.cpp).
+    assert.equal(e.avr_fuse_low(a), 0x2a);
     assert.equal(e.avr_fuse_high(a), 0xff);
     assert.deepEqual([0, 1, 2].map(i => e.avr_signature_byte(a, i)), [0x1e, 0x90, 0x07]);
     assert.equal(e.avr_clock_divider(a), 8);
@@ -269,7 +270,7 @@ test('ATtiny13A accepts SPM as a disabled factory-fuse instruction', async () =>
   }
 });
 
-test('ATtiny13A reads factory fuse bytes through RFLB and SELFPRGEN', async () => {
+test('ATtiny13A reads its fuse bytes through RFLB and SELFPRGEN', async () => {
   const { instance } = await WebAssembly.instantiate(wasm, {
     env: { emscripten_notify_memory_growth() {} },
     wasi_snapshot_preview1: { random_get: () => 0 },
@@ -290,7 +291,8 @@ test('ATtiny13A reads factory fuse bytes through RFLB and SELFPRGEN', async () =
     new Uint8Array(e.memory.buffer, p, flash.length).set(flash);
     assert.equal(e.avr_load(a, p, flash.length), 1);
     e.avr_run(a, 200);
-    assert.equal(e.avr_data_read(a, 17), 0x6a);
+    // The low fuse with EESAVE programmed, as MicroCore writes it (avr.cpp).
+    assert.equal(e.avr_data_read(a, 17), 0x2a);
     assert.equal(e.avr_data_read(a, 18), 0xff);
     assert.equal(e.avr_data_read(a, 19), 0xff);
     assert.equal(e.avr_data_read(a, 0x57), 0);
@@ -598,10 +600,11 @@ test('ATtiny85 profile: sizes, signature, factory clock', async () => {
     assert.equal(e.avr_data_size(a), 0x260);
     assert.equal(e.avr_eeprom_size(a), 512);
     // Table 20-7 (p. 150): signature 1E 93 0B. Tables 20-4 and 20-5 (p. 148-149): factory high
-    // fuse 0xDF and low fuse 0x62.
+    // fuse 0xDF and low fuse 0x62; the high fuse has EESAVE (bit 3) programmed as ATTinyCore's
+    // "EEPROM retained" writes it (avr.cpp): 0xD7.
     assert.deepEqual([0, 1, 2].map((i) => e.avr_signature_byte(a, i)), [0x1e, 0x93, 0x0b]);
     assert.equal(e.avr_fuse_low(a), 0x62);
-    assert.equal(e.avr_fuse_high(a), 0xdf);
+    assert.equal(e.avr_fuse_high(a), 0xd7);
     // CKDIV8 is programmed, so CLKPS = 0011 after reset (6.5.2, p. 32): the 8 MHz RC oscillator
     // (Table 6-1, p. 25) divided by 8.
     assert.equal(e.avr_clock_divider(a), 8);
@@ -1027,8 +1030,8 @@ test('ATtiny13A keeps its own vector order for pending interrupts', async () => 
 test('ATtiny85 reads fuse and lock bytes through RFLB', async () => {
   // 2586Q 19.6.1-19.6.2 (p. 143-144): RFLB | SPMEN, then LPM within three cycles with Z = 0 (low
   // fuse), 1 (lock bits), 2 (extended fuse), 3 (high fuse); both bits clear after the LPM.
-  // Factory values: Tables 20-3 to 20-5 (p. 148-149); unprogrammed lock bits read one (19.6).
-  // SPMCSR bits 7:6 are reserved (19.9.1, p. 145). Without RFLB, LPM reads the flash.
+  // Factory values: Tables 20-3 to 20-5 (p. 148-149), the high fuse with EESAVE programmed (0xD7,
+  // avr.cpp); unprogrammed lock bits read one (19.6). SPMCSR bits 7:6 are reserved (19.9.1, p. 145). Without RFLB, LPM reads the flash.
   const read = (z, d) => [ldi(30, z), ldi(16, 0x09), out(T85.SPMCSR, 16), lpm(d)];
   await withTiny85([
     ldi(31, 0),
@@ -1040,12 +1043,12 @@ test('ATtiny85 reads fuse and lock bytes through RFLB', async () => {
   ], (e, a) => {
     settle(e, a);
     assert.equal(e.avr_data_read(a, 17), 0x62);
-    assert.equal(e.avr_data_read(a, 18), 0xdf);
+    assert.equal(e.avr_data_read(a, 18), 0xd7);
     assert.equal(e.avr_data_read(a, 19) & 0x03, 0x03);
     assert.equal(e.avr_data_read(a, 20), 0xff);
     assert.equal(e.avr_data_read(a, 21), 0);
     assert.equal(e.avr_data_read(a, 23), 0x09);
-    assert.equal(e.avr_data_read(a, 24), 0xdf);
+    assert.equal(e.avr_data_read(a, 24), 0xd7);
     assert.equal(e.avr_data_read(a, 22), 0xf0); // Low byte of LDI r31,0 (0xe0f0) at flash 0.
     assert.equal(e.avr_data_read(a, T85.SPMCSR + 0x20), 0);
   });
