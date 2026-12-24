@@ -761,6 +761,11 @@ struct atmega32u4_t
     uint32_t jumperly_twi_epoch = 0;
     void* jumperly_owner = nullptr;
     uint64_t jumperly_instructions = 0;
+    // Grows with everything that can change what the pads show or what the
+    // input path makes of them: a store into an I/O register, a peripheral
+    // event, a change of the sleep mode, a change by the host. While it stands
+    // still the host keeps the pad states it has worked out (avr.cpp).
+    uint32_t jumperly_pad_epoch = 0;
 
     // ATmega2560 XMEM transaction-level attachment; never alias internal SRAM.
     // The host callback receives the address driven on the enabled address lines.
@@ -988,6 +993,10 @@ struct atmega32u4_t
             data[ptr] = x;
             return;
         }
+        // Every I/O register but the stack pointer and SREG.
+        if(ptr < sram_start() && ptr >= 0x20 &&
+           (ptr < reg::addr::SPL || ptr > reg::addr::SREG))
+            ++jumperly_pad_epoch;
         if(ptr < st_handlers.size())
         {
             if(merged)

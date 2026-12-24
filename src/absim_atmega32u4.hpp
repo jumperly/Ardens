@@ -854,6 +854,7 @@ void atmega32u4_t::enter_sleep328p()
     uint8_t mode = (data[reg::addr::SMCR] >> 1) & 7;
     // SM=4 and 5 are reserved on this part.
     if(mode == 4 || mode == 5) return;
+    ++jumperly_pad_epoch;
     update_sync_timers();
     if(is_32u4()) update_timer4();
     sleep328p = true;
@@ -891,6 +892,7 @@ void atmega32u4_t::leave_sleep328p()
         sleep328p_mode = 0;
         return;
     }
+    ++jumperly_pad_epoch;
     update_sync_timers();
     if(is_32u4()) update_timer4();
     uint64_t elapsed = cycle_count - sleep328p_start_cycle;
@@ -1465,6 +1467,7 @@ bool atmega32u4_t::advance_peripherals()
         if(jumperly_gate && !jumperly_gate(*this, qi.type))
             return false;
         peripheral_queue.pop();
+        if(qi.type != PQ_INTERRUPT) ++jumperly_pad_epoch;
         switch(qi.type)
         {
         case PQ_SPI: update_spi(); break;

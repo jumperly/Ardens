@@ -67,6 +67,14 @@ struct Avr {
     std::array<uint8_t,7> alt_sync_input{};
     uint64_t alt_sync_last_cycle = 0;
     bool alt_sync_clock_running = true;
+    // The input path has come to rest: nothing has changed since
+    // `inputs_epoch` was first seen, every synchronizer stage holds the level
+    // of its pad and no filtered edge waits. Until the epoch moves on, another
+    // pass over the pads would leave everything as it is (refresh_inputs).
+    static constexpr uint64_t INPUTS_SETTLE_CYCLES = 8;
+    bool inputs_settled = false;
+    uint32_t inputs_epoch = 0;
+    uint64_t inputs_since_cycle = 0;
     uint8_t last_pinb = 0, last_pinc = 0, last_pind = 0, last_pine = 0;
     uint8_t last_pinj = 0, last_pink = 0, last_pinl = 0;
     size_t serial_pos = 0;
@@ -221,6 +229,7 @@ struct Avr {
     bool detach_twi_host() {
         if(pending != I2C || !cpu.twi_busy ||
            cpu.twi_pending == atmega32u4_t::TWI_PENDING_NONE) return false;
+        ++cpu.jumperly_pad_epoch;
         twi_host_detached = true;
         cpu.jumperly_twi_host_detached = true;
         twi_host_phase = uint32_t(cpu.twi_pending);
@@ -236,6 +245,7 @@ struct Avr {
     }
     bool complete_twi_host(uint32_t value) {
         if(!twi_host_valid() || pending != NONE || ready != NONE) return false;
+        ++cpu.jumperly_pad_epoch;
         twi_host_detached = false;
         cpu.jumperly_twi_host_detached = false;
         ready = I2C;
@@ -283,6 +293,7 @@ struct Avr {
     void complete(uint32_t value) {
         Bus kind = pending;
         if(kind == NONE) return;
+        ++cpu.jumperly_pad_epoch;
         pending = NONE;
         cpu.jumperly_blocked = false;
         if(kind == I2C || kind == ADC) {
@@ -302,6 +313,7 @@ struct Avr {
         cpu.advance_peripherals();
     }
     void reset_ports(bool notify_host = false) {
+        ++cpu.jumperly_pad_epoch;
         if(cpu.is_tiny()) {
             const tiny_regs_t& t = cpu.tiny();
             ++spi_master_abort_epoch;
@@ -540,6 +552,11 @@ struct Avr {
         auto& status = cpu.data[uart_base(port)];
         uint64_t elapsed = cpu.cycle_count - u.uart_prev_cycle;
         u.uart_prev_cycle = cpu.cycle_count;
+        if(u.tx_shift < 0 && u.tx_buffer < 0 && u.uart_rx.empty()) {
+            // Nothing on either line: only a stopped clock holds back the receiver.
+            if(uart_clock_gated(port)) u.rx_next_cycle += elapsed;
+            return;
+        }
         if(uart_clock_gated(port)) {
             if(u.tx_shift >= 0) u.tx_done += elapsed;
             u.rx_next_cycle += elapsed;
@@ -580,7 +597,11 @@ struct Avr {
                 }
             }
         }
-        if(changed) cpu.schedule_interrupt_check();
+        if(changed) {
+            // The ATmega2560 drives TXD while a frame is on its way (drive()).
+            ++cpu.jumperly_pad_epoch;
+            cpu.schedule_interrupt_check();
+        }
     }
     void service_usb() {
         // A missing VBUS detaches the native USB host. Discard both directions
@@ -657,6 +678,7 @@ struct Avr {
         if(cpu.is_tiny()) return -1;
         auto state = spi_slave_state();
         if((state & 5) != 5 || cpu.spi_slave_busy) return -1;
+        ++cpu.jumperly_pad_epoch;
         bool lsb = cpu.data[addr::SPCR] & 0x20;
         cpu.spi_slave_rx = lsb ? reverse_bits(wire) : wire;
         cpu.spi_slave_busy = true;
@@ -666,6 +688,7 @@ struct Avr {
     void spi_slave_complete() {
         if(cpu.is_tiny()) return;
         if(!cpu.spi_slave_busy) return;
+        ++cpu.jumperly_pad_epoch;
         cpu.spi_slave_busy = false;
         if((spi_slave_state() & 5) != 5) return;
         cpu.data[addr::SPDR] = cpu.spi_slave_rx;
@@ -1326,6 +1349,7 @@ struct Avr {
         if(before == high) {
             return;
         }
+        ++cpu.jumperly_pad_epoch;
         acsr = uint8_t((acsr & ~0x20) | (high ? 0x20 : 0));
         unsigned mode = acsr & 3;
         if(mode == 0 || (mode == 2 && !high) || (mode == 3 && high)) {
@@ -1337,6 +1361,11 @@ struct Avr {
     // timer events at the end of a multi-cycle instruction. A capture must
     // see TCNT at its own sample clock, not a later compare/overflow clock.
     void advance_alt_sync() {
+        if(inputs_at_rest()) {
+            // Every stage holds the level of its pad: only the clock moves on.
+            alt_sync_last_cycle = cpu.cycle_count;
+            return;
+        }
         if(alt_sync_clock_running) {
             while(alt_sync_last_cycle < cpu.cycle_count) {
                 const auto previous = alt_sync_sample;
@@ -1350,6 +1379,8 @@ struct Avr {
                 }
                 ++alt_sync_last_cycle;
                 const uint64_t sample_cycle = alt_sync_last_cycle;
+                // An edge may clock a timer, capture it or fault its outputs.
+                if(previous != alt_sync_sample) ++cpu.jumperly_pad_epoch;
                 if(previous[0] != alt_sync_sample[0])
                     cpu.timer_external_clock_edge(0, alt_sync_sample[0] != 0, sample_cycle, true);
                 if(previous[1] != alt_sync_sample[1])
@@ -1372,10 +1403,37 @@ struct Avr {
             }
         }
     }
+    // The pads change without a step of the epoch: the external memory bus
+    // (ATmega2560) shows the last address, and OC0A with OC1C on one pad
+    // (ATmega32U4) compare the counters themselves (pwm()).
+    bool pads_unsteady() const {
+        return cpu.xmem_enabled() || (cpu.is_32u4() &&
+            (cpu.data[addr::TCCR0A] & 0xc0) && (cpu.data[addr::TCCR1A] & 0x0c));
+    }
+    bool inputs_at_rest() const {
+        return inputs_settled && inputs_epoch == cpu.jumperly_pad_epoch;
+    }
+    // An enabled pin interrupt is looked at on every instruction: its flag or,
+    // for a low-level request, its pad may have waited for SREG.I.
+    void request_pin_interrupts() {
+        if(((cpu.data[addr::SREG] & 0x80) || cpu.sleep328p) &&
+           (cpu.data[addr::EIMSK] ||
+            (cpu.data[addr::PCIFR] & cpu.data[addr::PCICR])))
+            cpu.schedule_interrupt_check();
+    }
     void refresh_inputs() {
         if(cpu.is_tiny()) {
             refresh_tiny_inputs();
             return;
+        }
+        if(inputs_at_rest()) {
+            alt_sync_last_cycle = cpu.cycle_count;
+            request_pin_interrupts();
+            return;
+        }
+        if(inputs_epoch != cpu.jumperly_pad_epoch) {
+            inputs_epoch = cpu.jumperly_pad_epoch;
+            inputs_since_cycle = cpu.cycle_count;
         }
         std::array<uint8_t,11> pin_targets{};
         for(unsigned gpio=0; gpio<pin_count(); ++gpio) {
@@ -1492,6 +1550,7 @@ struct Avr {
             (!cpu.sleep328p || cpu.sleep328p_mode == 0)) {
             // Both AVR chips have a hardware mode-fault input. Leonardo's
             // PB0/SS is internal to the RX LED circuit, not exposed by ICSP.
+            ++cpu.jumperly_pad_epoch;
             cpu.data[addr::SPCR] &= ~0x10;
             cpu.data[addr::SPSR] |= 0x80;
             if(cpu.spi_busy) ++spi_master_abort_epoch;
@@ -1542,10 +1601,15 @@ struct Avr {
         if((cpu.is_32u4() || (cpu.data[addr::PCICR] & 1)) &&
             ((last_pinb ^ pb) & cpu.data[addr::PCMSK0])) cpu.data[addr::PCIFR] |= 1;
         last_pinb = pb; last_pinc = pc; last_pind = pd; last_pine = pe;
-        if(((cpu.data[addr::SREG] & 0x80) || cpu.sleep328p) &&
-           (cpu.data[addr::EIMSK] ||
-            (cpu.data[addr::PCIFR] & cpu.data[addr::PCICR])))
-            cpu.schedule_interrupt_check();
+        // Three synchronizer stages and the four cycles of a capture's noise
+        // canceler or of a Timer4 fault's fit into the settling time.
+        inputs_settled = cpu.cycle_count - inputs_since_cycle >= INPUTS_SETTLE_CYCLES &&
+            !pads_unsteady() &&
+            std::none_of(pin_sync_pending.begin(), pin_sync_pending.end(),
+                [](bool waiting) { return waiting; }) &&
+            (!alt_sync_clock_running || (alt_sync_sample == alt_sync_input &&
+                alt_sync_stage2 == alt_sync_input && alt_sync_stage1 == alt_sync_input));
+        request_pin_interrupts();
     }
     std::array<uint8_t,70> outputs() const {
         std::array<uint8_t,70> v{};
@@ -1560,6 +1624,31 @@ struct Avr {
         }
         v[i] = cpu.data[addr::MCUCR] & 0x10;
         return v;
+    }
+    // What the host sees of the pads, worked out again only when something that
+    // goes into it may have changed.
+    struct PadView {
+        std::array<uint8_t,70> outputs{};
+        std::array<Pwm,15> pwms{};
+        uint32_t spi_slave = 0;
+        bool operator!=(PadView const& other) const {
+            return outputs != other.outputs || pwms != other.pwms ||
+                spi_slave != other.spi_slave;
+        }
+    };
+    PadView view;
+    uint32_t view_epoch = 0;
+    bool view_ready = false;
+    bool view_stale() const {
+        return !view_ready || view_epoch != cpu.jumperly_pad_epoch || pads_unsteady();
+    }
+    PadView const& pad_view() {
+        if(view_stale()) {
+            view = {outputs(), pwms(), spi_slave_state()};
+            view_epoch = cpu.jumperly_pad_epoch;
+            view_ready = true;
+        }
+        return view;
     }
     uint32_t run_tiny(uint32_t budget) {
         if(!cpu.RSTDISBL() && inputs[5] == 0) return 0;
@@ -1738,6 +1827,7 @@ void avr_gpio_input(Avr* a, uint32_t gpio, uint32_t level) {
     if(gpio < a->pin_count() && level <= 2) {
         const uint8_t previous = a->inputs[gpio];
         a->inputs[gpio] = uint8_t(level);
+        if(previous != level) ++a->cpu.jumperly_pad_epoch;
         if(a->cpu.is_tiny()) {
             if(gpio == 5 && !a->cpu.RSTDISBL() && level == 0 && previous != 0) {
                 a->cpu.data[a->cpu.tiny().mcusr] |= reg::bit::MCUSR::EXTRF;
@@ -1768,18 +1858,25 @@ uint32_t avr_twi_slave_claims(Avr* a, uint32_t address, uint32_t read) {
 uint32_t avr_twi_slave_ready(Avr* a) { return !a->cpu.is_tiny() && a->cpu.twi_slave_ready() ? 1u : 0u; }
 uint32_t avr_twi_slave_address(Avr* a, uint32_t address, uint32_t read) {
     if(a->cpu.is_tiny()) return 0;
+    ++a->cpu.jumperly_pad_epoch;
     return a->cpu.twi_slave_address(uint8_t(address), read != 0, address == 0) ? 1u : 0u;
 }
 uint32_t avr_twi_slave_write(Avr* a, uint32_t byte) {
     if(a->cpu.is_tiny()) return 0;
     if(!(a->cpu.data[addr::TWCR] & 4) || (a->cpu.data[addr::PRR0] & 0x80)) return 0;
+    ++a->cpu.jumperly_pad_epoch;
     return a->cpu.twi_slave_write(uint8_t(byte)) ? 1u : 0u;
 }
 uint32_t avr_twi_slave_read(Avr* a, uint32_t master_ack) {
     if(a->cpu.is_tiny()) return 0;
+    ++a->cpu.jumperly_pad_epoch;
     return a->cpu.twi_slave_read(master_ack != 0);
 }
-void avr_twi_slave_stop(Avr* a) { if(!a->cpu.is_tiny()) a->cpu.twi_slave_stop(); }
+void avr_twi_slave_stop(Avr* a) {
+    if(a->cpu.is_tiny()) return;
+    ++a->cpu.jumperly_pad_epoch;
+    a->cpu.twi_slave_stop();
+}
 uint32_t avr_twi_host_detach(Avr* a) { return !a->cpu.is_tiny() && a->detach_twi_host() ? 1u : 0u; }
 uint32_t avr_twi_host_pending(Avr* a) { return !a->cpu.is_tiny() && a->twi_host_valid() ? 1u : 0u; }
 uint32_t avr_twi_host_complete(Avr* a, uint32_t value) {
@@ -1792,8 +1889,10 @@ void avr_twi_host_abort(Avr* a) {
     a->cpu.jumperly_twi_host_detached = false;
 }
 void avr_analog_input(Avr* a, uint32_t channel, int32_t millivolts) {
-    if(channel < (a->cpu.is_tiny() ? 6u : a->analog_mv.size()))
-        a->analog_mv[channel] = std::clamp(millivolts, -1, 20000);
+    if(channel >= (a->cpu.is_tiny() ? 6u : a->analog_mv.size())) return;
+    const int32_t level = std::clamp(millivolts, -1, 20000);
+    if(a->analog_mv[channel] != level) ++a->cpu.jumperly_pad_epoch;
+    a->analog_mv[channel] = level;
 }
 int avr_uart_take(Avr* a, uint32_t port) {
     if(a->has_uart(port)) {
@@ -1837,9 +1936,7 @@ uint32_t avr_run(Avr* a, uint32_t budget) {
     if(c.is_tiny()) return a->run_tiny(budget);
     auto start = a->oscillator_cycles;
     if(!c.program_loaded || a->pending != Avr::NONE) return 0;
-    auto before = a->outputs();
-    auto pwm_before = a->pwms();
-    auto spi_before = a->spi_slave_state();
+    const Avr::PadView before = a->pad_view();
     auto spi_abort_before = a->spi_master_abort_epoch;
     while(!a->halted && a->oscillator_cycles-start < budget) {
         for(unsigned port=0; port<4; ++port) if(a->has_uart(port)) a->service_uart(port);
@@ -1884,7 +1981,7 @@ uint32_t avr_run(Avr* a, uint32_t budget) {
         // engine can then stop other MCUs at this time, rather than discovering a
         // zero-progress request at the start of the next slice.
         if(!c.advance_peripherals()) break;
-        if(before != a->outputs() || pwm_before != a->pwms() || spi_before != a->spi_slave_state() ||
+        if((a->view_stale() && a->pad_view() != before) ||
             spi_abort_before != a->spi_master_abort_epoch ||
             c.serial_bytes.size() > a->serial_pos || a->uart_output_pending()) break;
     }

@@ -969,6 +969,70 @@ void atmega32u4_t::timer_external_clock_edge(
     sync_reschedule(*this);
 }
 
+// What the pads and their PWM report take from the timers (jumperly/avr.cpp):
+// the output latches, the compare values in use, TOP, the clock and the mode.
+// A store and a peripheral event step the pad epoch themselves. A read of a
+// timer register and a captured edge bring the timers up to date as well, and
+// may hand over a buffered compare value: the watch steps the epoch when
+// any of it has changed while it was alive.
+struct timer_pads_watch
+{
+    struct pads_t
+    {
+        uint32_t a, b, c, top, divider, bits;
+        bool operator!=(pads_t const& o) const
+        {
+            return a != o.a || b != o.b || c != o.c || top != o.top ||
+                divider != o.divider || bits != o.bits;
+        }
+    };
+    static pads_t of(atmega32u4_t::timer8_t const& t)
+    {
+        return {t.ocrNa, t.ocrNb, 0, t.top, t.divider, uint32_t(t.ocA) | uint32_t(t.ocB) << 1 |
+            uint32_t(t.phase_correct) << 3 | uint32_t(t.fast_pwm) << 4};
+    }
+    static pads_t of(atmega32u4_t::timer16_t const& t)
+    {
+        return {t.ocrNa, t.ocrNb, t.ocrNc, t.top, t.divider, uint32_t(t.ocA) | uint32_t(t.ocB) << 1 |
+            uint32_t(t.ocC) << 2 | uint32_t(t.phase_correct) << 3 | uint32_t(t.fast_pwm) << 4};
+    }
+    static pads_t of(atmega32u4_t::timer10_t const& t)
+    {
+        uint32_t bits = uint32_t(t.ocA) | uint32_t(t.ocB) << 1 | uint32_t(t.ocD) << 2 |
+            uint32_t(t.phase_correct) << 3 | uint32_t(t.enhc) << 4;
+        for(unsigned i = 0; i < t.dead_pairs.size(); ++i)
+            bits |= (uint32_t(t.dead_pairs[i].primary) | uint32_t(t.dead_pairs[i].complement) << 1)
+                << (5 + 2 * i);
+        return {t.ocrNa, t.ocrNb, t.ocrNd, t.top, t.divider, bits};
+    }
+    unsigned read(std::array<pads_t, 6>& out) const
+    {
+        unsigned n = 0;
+        if(timer4) { out[n++] = of(cpu.timer4); return n; }
+        out[n++] = of(cpu.timer0);
+        out[n++] = of(cpu.timer1);
+        if(!cpu.is_32u4()) out[n++] = of(cpu.timer2);
+        if(!cpu.is_328p()) out[n++] = of(cpu.timer3);
+        if(cpu.is_2560())
+        {
+            out[n++] = of(cpu.timer4mega);
+            out[n++] = of(cpu.timer5);
+        }
+        return n;
+    }
+    atmega32u4_t& cpu;
+    bool timer4;
+    std::array<pads_t, 6> before;
+    timer_pads_watch(atmega32u4_t& c, bool t4 = false) : cpu(c), timer4(t4) { read(before); }
+    ~timer_pads_watch()
+    {
+        std::array<pads_t, 6> now;
+        const unsigned count = read(now);
+        for(unsigned i = 0; i < count; ++i)
+            if(now[i] != before[i]) { ++cpu.jumperly_pad_epoch; return; }
+    }
+};
+
 static void timer16_latch_capture(
     atmega32u4_t& cpu, atmega32u4_t::timer16_t& timer, uint64_t sample_cycle)
 {
@@ -977,6 +1041,7 @@ static void timer16_latch_capture(
         ((cpu.data[timer.base_addr + 1] >> 1) & 12);
     // ICRn is TOP in these modes, so the input capture unit is disabled.
     if(wgm == 8 || wgm == 10 || wgm == 12 || wgm == 14) return;
+    timer_pads_watch watch(cpu);
     sync_advance_to(cpu, sample_cycle);
     sync_refresh_configs(cpu, false);
     sync_reschedule(cpu);
@@ -1066,6 +1131,7 @@ void atmega32u4_t::timer1_capture_edge(bool high)
 
 void atmega32u4_t::update_sync_timers()
 {
+    timer_pads_watch watch(*this);
     sync_advance_to(*this, cycle_count);
     sync_refresh_configs(*this, false);
     sync_reschedule(*this);
@@ -1854,6 +1920,7 @@ void atmega32u4_t::timer4_fault_sample(bool pin, bool comparator, uint64_t sampl
     }
     if(!t.fault_pending || sample_cycle < t.fault_due) return;
     t.fault_pending = false;
+    ++jumperly_pad_epoch;
     timer4_advance_to(*this, sample_cycle);
     // A fault clears the COM bits and releases the pins to PORT/DDR.
     data[reg::addr::TCCR4A] &= 0x0f;
@@ -1867,6 +1934,7 @@ void atmega32u4_t::timer4_fault_sample(bool pin, bool comparator, uint64_t sampl
 
 void atmega32u4_t::update_timer4()
 {
+    timer_pads_watch watch(*this, true);
     timer4_advance_to(*this, cycle_count);
     timer4_refresh_config(*this, false);
     timer4_reschedule(*this);
