@@ -102,6 +102,11 @@ struct Avr {
     // Resets of a tiny chip (power-on, external, watchdog, brown-out), for the
     // host: it lets go of what the firmware had open on the pins.
     uint32_t reset_count = 0;
+    // The start-up time after a reset (avr_startup_delay), in cycles of the
+    // undivided clock still to pass. The chip stands in reset meanwhile: no
+    // instruction runs, no peripheral has a clock, the pins stay released.
+    bool startup_delay = false;
+    uint64_t startup_left = 0;
     explicit Avr(avr_device_t device = avr_device_t::atmega32u4) {
         cpu.device = device;
         inputs.fill(2);
@@ -155,7 +160,9 @@ struct Avr {
             return static_cast<Avr*>(c.jumperly_owner)->gate(type);
         };
         cpu.jumperly_reset = [](atmega32u4_t& c) {
-            static_cast<Avr*>(c.jumperly_owner)->reset_ports(true);
+            auto* a = static_cast<Avr*>(c.jumperly_owner);
+            a->reset_ports(true);
+            a->begin_startup(false);
         };
         reset_ports();
     }
@@ -311,6 +318,54 @@ struct Avr {
         // Resume only due peripheral events. A second request at the same cycle can
         // be serviced by the host before the next instruction runs.
         cpu.advance_peripherals();
+    }
+    // "After all reset sources have gone inactive, a delay counter is invoked,
+    // stretching the internal reset" (DS40002061B 11.1, p. 56; the same words in
+    // 2549Q, 7766J, 2586Q and DS40002307A), whatever the reset was. Its length is
+    // what the fuses of the boards select, by the typical numbers for 5 V.
+    uint64_t startup_cycles(bool power_on) const {
+        const uint64_t ms = cpu.source_clock_hz() / 1000u;
+        // Low fuse 0x2A: the RC oscillator, SUT = 10 (DS40002307A Table 6-5).
+        if(cpu.is_tiny13a()) return 14 + 64 * ms;
+        if(cpu.is_tiny85())
+            // Low fuse 0xF1: the PLL, SUT = 11 (2586Q Table 6-5; the last 4 ms
+            // come with a power-on reset alone). 0x62 and 0xE2: the RC
+            // oscillator, SUT = 10 (Table 6-7).
+            return cpu.tiny85_pll_clock() ? 14 + 16384 + (power_on ? 68 : 64) * ms : 14 + 64 * ms;
+        // Low fuse 0xFF: the crystal, CKSEL0 = 1, SUT = 11 (DS40002061B Table
+        // 9-4, 2549Q Table 10-4, 7766J Table 6-4).
+        return 14 + 16384 + 65 * ms;
+    }
+    void begin_startup(bool power_on) {
+        startup_left = startup_delay ? startup_cycles(power_on) : 0;
+    }
+    // Lets the start-up time run, up to `budget` cycles of it. An EEPROM write
+    // the reset found under way is completed by its own oscillator meanwhile,
+    // in 3.4 ms (DS40002061B 8.4.2: "the write operation will be completed").
+    void pass_startup(uint64_t budget) {
+        const uint64_t passed = std::min(startup_left, budget);
+        startup_left -= passed;
+        oscillator_cycles += passed;
+        if(startup_left == 0) finish_eeprom_write();
+    }
+    // Completes a byte the guest started to program; false without one.
+    bool finish_eeprom_write() {
+        if(cpu.is_tiny()) {
+            if(!cpu.tiny_eeprom_write_pending) return false;
+            cpu.tiny_eeprom_done_cycle = cpu.cycle_count;
+            cpu.update_tiny_eeprom();
+            return true;
+        }
+        if(cpu.eeprom_program_cycles == 0) return false;
+        cpu.eeprom_program_cycles = 0;
+        cpu.data[reg::addr::EECR] &= uint8_t(~reg::bit::EECR::EEPE);
+        cpu.eeprom_write_addr &= uint32_t(cpu.eeprom_size() - 1);
+        cpu.eeprom[cpu.eeprom_write_addr] = uint8_t(cpu.eeprom_write_data);
+        cpu.eeprom_busy = cpu.eeprom_clear_eempe_cycles != 0;
+        cpu.eeprom_modified = true;
+        cpu.eeprom_dirty = true;
+        cpu.eeprom_modified_bytes.set(cpu.eeprom_write_addr);
+        return true;
     }
     void reset_ports(bool notify_host = false) {
         ++cpu.jumperly_pad_epoch;
@@ -1657,6 +1712,10 @@ struct Avr {
         const auto before = outputs();
         const auto pwm_before = pwms();
         while(!halted && oscillator_cycles - start < budget) {
+            if(startup_left != 0) {
+                pass_startup(budget - (oscillator_cycles - start));
+                continue;
+            }
             refresh_tiny_inputs();
             refresh_tiny85_usi();
             refresh_tiny_comparator();
@@ -1697,6 +1756,7 @@ int avr_load(Avr* a, const uint8_t* data, uint32_t len) {
     a->cpu.soft_reset(true);
     a->cpu.data[addr::MCUSR] |= reg::bit::MCUSR::PORF;
     a->reset_ports();
+    a->begin_startup(true);
     // The attached SRAM shares the board supply: a new image is a power-on.
     std::fill(a->xmem_sram.begin(), a->xmem_sram.end(), uint8_t(0));
     return 1;
@@ -1705,10 +1765,21 @@ void avr_reset(Avr* a, uint32_t power_on) {
     a->cpu.soft_reset(power_on != 0);
     a->cpu.data[addr::MCUSR] |= power_on ? reg::bit::MCUSR::PORF : reg::bit::MCUSR::EXTRF;
     a->reset_ports();
+    a->begin_startup(power_on != 0);
     // External SRAM is powered from the board 5 V rail: it keeps its contents
     // over a warm reset and is cleared like internal SRAM after power loss.
     if(power_on) std::fill(a->xmem_sram.begin(), a->xmem_sram.end(), uint8_t(0));
 }
+// Whether the chip waits its start-up time after a reset, as it does on a board
+// (Avr::startup_cycles). Off at first: the program then starts with the first
+// cycle, which a test that counts cycles wants. Set it before avr_load.
+void avr_startup_delay(Avr* a, uint32_t on) {
+    a->startup_delay = on != 0;
+    if(!a->startup_delay) a->startup_left = 0;
+}
+// Whether the chip still waits that time: its program has not started and
+// reads no pin.
+uint32_t avr_in_startup(Avr* a) { return a->startup_left != 0; }
 void avr_usb_vbus(Avr* a, uint32_t connected, uint32_t signal_transition) {
     if(!a->cpu.is_32u4()) return;
     a->cpu.set_usb_vbus(connected != 0, signal_transition != 0);
@@ -1770,25 +1841,7 @@ uint32_t avr_eeprom_take_changed(Avr* a) {
 // self-timed programming does: the host calls it when a run ends, so a Reset
 // or a Stop right after EEPROM.write() keeps the byte. It sets the changed
 // flag and returns 1 when it completed a write, 0 without one.
-uint32_t avr_eeprom_finish_write(Avr* a) {
-    auto& c = a->cpu;
-    if(c.is_tiny()) {
-        if(!c.tiny_eeprom_write_pending) return 0;
-        c.tiny_eeprom_done_cycle = c.cycle_count;
-        c.update_tiny_eeprom();
-        return 1;
-    }
-    if(c.eeprom_program_cycles == 0) return 0;
-    c.eeprom_program_cycles = 0;
-    c.data[reg::addr::EECR] &= uint8_t(~reg::bit::EECR::EEPE);
-    c.eeprom_write_addr &= uint32_t(c.eeprom_size() - 1);
-    c.eeprom[c.eeprom_write_addr] = uint8_t(c.eeprom_write_data);
-    c.eeprom_busy = c.eeprom_clear_eempe_cycles != 0;
-    c.eeprom_modified = true;
-    c.eeprom_dirty = true;
-    c.eeprom_modified_bytes.set(c.eeprom_write_addr);
-    return 1;
-}
+uint32_t avr_eeprom_finish_write(Avr* a) { return a->finish_eeprom_write() ? 1u : 0u; }
 uint32_t avr_fuse_low(Avr* a) { return a->cpu.fuse_lo; }
 // The ATtiny85's low fuse as ATTinyCore 1.5.2's "Burn Bootloader" programs it
 // for its clock menu (boards.txt:345-352, 377-380): 0x62 the factory 1 MHz
@@ -1939,6 +1992,10 @@ uint32_t avr_run(Avr* a, uint32_t budget) {
     const Avr::PadView before = a->pad_view();
     auto spi_abort_before = a->spi_master_abort_epoch;
     while(!a->halted && a->oscillator_cycles-start < budget) {
+        if(a->startup_left != 0) {
+            a->pass_startup(budget - (a->oscillator_cycles - start));
+            continue;
+        }
         for(unsigned port=0; port<4; ++port) if(a->has_uart(port)) a->service_uart(port);
         if(c.is_32u4()) a->service_usb();
         a->refresh_inputs();

@@ -3132,3 +3132,149 @@ test('ATtiny85 SBI and CBI on USICR and USISR write only the addressed bit', asy
     assert.equal(masked(23), 1);
   });
 });
+
+// avr_startup_delay: "after all reset sources have gone inactive, a delay counter is invoked,
+// stretching the internal reset" (DS40002061B 11.1), and the clock source needs its own start-up time
+// on top. Cycles of the undivided clock for the fuses the boards ship with.
+const STARTUP_CHIPS = [
+  // Low fuse 0xFF: the crystal, CKSEL0 = 1, SUT = 11. 16K CK, 14CK + 65 ms (7766J Table 6-4,
+  // DS40002061B Table 9-4, 2549Q Table 10-4).
+  { name: 'ATmega32U4', device: 0, flash: 32768, gpio: 13, ddr: 0x07, bit: 7, mhz: 16, wdt: 0x60,
+    powerOn: 14 + 16384 + 65 * 16000 },
+  { name: 'ATmega328P', device: 1, flash: 32768, gpio: 13, ddr: 0x04, bit: 5, mhz: 16, wdt: 0x60,
+    powerOn: 14 + 16384 + 65 * 16000 },
+  { name: 'ATmega2560', device: 2, flash: 262144, gpio: 11, ddr: 0x04, bit: 5, mhz: 16, wdt: 0x60,
+    powerOn: 14 + 16384 + 65 * 16000 },
+  // Low fuse 0x2A: the 9.6 MHz RC oscillator, SUT = 10. 14CK + 64 ms (DS40002307A Table 6-5).
+  { name: 'ATtiny13A', device: 3, flash: 1024, gpio: 0, ddr: 0x17, bit: 0, mhz: 9.6, wdt: 0x41,
+    powerOn: 14 + 64 * 9600 },
+  // Low fuses 0x62 and 0xE2: the 8 MHz RC oscillator, SUT = 10. 14CK + 64 ms (2586Q Table 6-7).
+  { name: 'ATtiny85 at 1 MHz', device: 4, flash: 8192, gpio: 0, ddr: 0x17, bit: 0, mhz: 8, wdt: 0x41,
+    fuse: 0x62, powerOn: 14 + 64 * 8000 },
+  { name: 'ATtiny85 at 8 MHz', device: 4, flash: 8192, gpio: 0, ddr: 0x17, bit: 0, mhz: 8, wdt: 0x41,
+    fuse: 0xe2, powerOn: 14 + 64 * 8000 },
+  // Low fuse 0xF1: the PLL, SUT = 11. 14CK + 16K CK + 64 ms, and 4 ms more from a power-on reset
+  // (2586Q Table 6-5).
+  { name: 'ATtiny85 at 16 MHz', device: 4, flash: 8192, gpio: 0, ddr: 0x17, bit: 0, mhz: 16, wdt: 0x41,
+    fuse: 0xf1, powerOn: 14 + 16384 + 68 * 16000, warm: 14 + 16384 + 64 * 16000 },
+];
+
+/** Runs `check` on a chip that waits its start-up time and then executes `words`. */
+async function withStartup(chip, words, check) {
+  const { instance } = await WebAssembly.instantiate(wasm, {
+    env: { emscripten_notify_memory_growth() {} },
+    wasi_snapshot_preview1: { random_get: () => 0 },
+  });
+  const e = instance.exports;
+  e._initialize();
+  const a = e.avr_new_device(chip.device);
+  if (chip.fuse !== undefined) e.avr_set_fuse_low(a, chip.fuse);
+  const flash = new Uint8Array(chip.flash).fill(255);
+  words.forEach((word, index) => {
+    flash[index * 2] = word & 0xff;
+    flash[index * 2 + 1] = word >> 8;
+  });
+  const p = e.malloc(flash.length);
+  try {
+    e.avr_startup_delay(a, 1);
+    new Uint8Array(e.memory.buffer, p, flash.length).set(flash);
+    assert.equal(e.avr_load(a, p, flash.length), 1);
+    check(e, a);
+  } finally {
+    e.free(p);
+    e.avr_delete(a);
+  }
+}
+
+/** Runs up to `cycles` of the undivided clock, over the returns of avr_run at pin changes. */
+function runUpTo(e, a, cycles) {
+  while (e.avr_cycles(a) < cycles) assert.ok(e.avr_run(a, cycles - e.avr_cycles(a)) > 0);
+}
+
+for (const chip of STARTUP_CHIPS) {
+  const ddrOn = 0x9a00 | (chip.ddr << 3) | chip.bit; // SBI DDRx,bit: the pin is driven low.
+  test(`${chip.name}: the program starts after the start-up time of a power-on and of an external reset`, async () => {
+    await withStartup(chip, [ddrOn, 0xcfff], (e, a) => {
+      assert.equal(e.avr_in_startup(a), 1);
+      assert.equal(e.avr_run(a, 1000), 1000);
+      runUpTo(e, a, chip.powerOn - 1);
+      assert.equal(e.avr_in_startup(a), 1);
+      assert.equal(e.avr_instructions(a), 0);
+      assert.equal(e.avr_gpio_state(a, chip.gpio), 0);
+      runUpTo(e, a, chip.powerOn + 16);
+      assert.equal(e.avr_in_startup(a), 0);
+      assert.equal(e.avr_gpio_state(a, chip.gpio), 1);
+
+      const at = e.avr_cycles(a);
+      const done = e.avr_instructions(a);
+      e.avr_reset(a, 0);
+      assert.equal(e.avr_in_startup(a), 1);
+      assert.equal(e.avr_gpio_state(a, chip.gpio), 0);
+      runUpTo(e, a, at + (chip.warm ?? chip.powerOn) - 1);
+      assert.equal(e.avr_instructions(a), done);
+      assert.equal(e.avr_gpio_state(a, chip.gpio), 0);
+      runUpTo(e, a, at + (chip.warm ?? chip.powerOn) + 16);
+      assert.equal(e.avr_in_startup(a), 0);
+      assert.equal(e.avr_gpio_state(a, chip.gpio), 1);
+    });
+  });
+
+  test(`${chip.name}: a watchdog reset waits the start-up time as well`, async () => {
+    // LDI r16, WDCE | WDE; STS or OUT; LDI r16, WDE (2K watchdog cycles, 16 ms); again; SBI DDRx.
+    const store = chip.wdt === 0x60 ? [0x9300, 0x0060] : [0xbd01];
+    const words = [0xe108, ...store, 0xe008, ...store, ddrOn, 0xcfff];
+    await withStartup(chip, words, (e, a) => {
+      runUpTo(e, a, chip.powerOn + 200);
+      assert.equal(e.avr_gpio_state(a, chip.gpio), 1);
+      while (e.avr_gpio_state(a, chip.gpio) === 1) assert.ok(e.avr_run(a, 64) > 0);
+      const at = e.avr_cycles(a);
+      const waited = at - chip.powerOn;
+      assert.ok(Math.abs(waited - 16 * 1000 * chip.mhz) < 300, `the watchdog came after ${waited} cycles`);
+      const done = e.avr_instructions(a);
+      runUpTo(e, a, at + (chip.warm ?? chip.powerOn) - 64);
+      assert.equal(e.avr_instructions(a), done);
+      assert.equal(e.avr_gpio_state(a, chip.gpio), 0);
+      runUpTo(e, a, at + (chip.warm ?? chip.powerOn) + 200);
+      assert.equal(e.avr_gpio_state(a, chip.gpio), 1);
+    });
+  });
+}
+
+for (const chip of STARTUP_CHIPS) {
+  test(`${chip.name}: an EEPROM write a reset finds under way is over when the program starts again`, async () => {
+    // "If a reset occurs while a write operation is in progress, the write operation will be completed
+    // provided that the power supply voltage is sufficient" (DS40002061B 8.4.2): 3.4 ms at most.
+    const [EECR, EEDR, EEARL] = chip.wdt === 0x60 ? [0x1f, 0x20, 0x21] : [0x1c, 0x1d, 0x1e];
+    const words = [
+      inp(18, EECR), ...setIo(EEARL, 5), ...setIo(EECR, 1), inp(19, EEDR), // r18: EEPE, r19: cell 5
+      0x3337, 0xf031, // CPI r19, 0x37; BREQ over the write
+      ...setIo(EEDR, 0x37), ...setIo(EECR, 4), ...setIo(EECR, 2), // EEMPE, then EEPE
+      0x9a00 | (chip.ddr << 3) | chip.bit, 0xcfff,
+    ];
+    await withStartup(chip, words, (e, a) => {
+      runUpTo(e, a, chip.powerOn + 400);
+      assert.equal(e.avr_gpio_state(a, chip.gpio), 1);
+      assert.equal(e.avr_data_read(a, 19), 0xff);
+      e.avr_reset(a, 0);
+      runUpTo(e, a, e.avr_cycles(a) + chip.powerOn + 400);
+      assert.equal(e.avr_gpio_state(a, chip.gpio), 1);
+      assert.equal(e.avr_data_read(a, 18) & 2, 0);
+      assert.equal(e.avr_data_read(a, 19), 0x37);
+    });
+  });
+}
+
+test('ATtiny85: the start-up time runs from the release of RESET', async () => {
+  const chip = STARTUP_CHIPS.find((c) => c.name === 'ATtiny85 at 8 MHz');
+  await withStartup(chip, [0x9ab8, 0xcfff], (e, a) => {
+    runUpTo(e, a, chip.powerOn + 16);
+    e.avr_gpio_input(a, 5, 0);
+    assert.equal(e.avr_run(a, 1000), 0); // Held in reset: no clock, the host's time runs on.
+    e.avr_gpio_input(a, 5, 1);
+    const at = e.avr_cycles(a);
+    runUpTo(e, a, at + chip.powerOn - 1);
+    assert.equal(e.avr_gpio_state(a, 0), 0);
+    runUpTo(e, a, at + chip.powerOn + 16);
+    assert.equal(e.avr_gpio_state(a, 0), 1);
+  });
+});

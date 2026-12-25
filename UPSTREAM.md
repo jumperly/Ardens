@@ -75,6 +75,15 @@ Full bit-waveform bus timing, arbitrary alternate-function mux modes,
 physical USB/ISP, and exact power/fuse behavior remain outside the model.
 ATmega2560 (ID 2), ATtiny13A (ID 3) and ATtiny85 (ID 4) are separate profiles.
 
+After every reset (power-on, RESET, watchdog) a chip stays in reset for its
+start-up time: the delay counter and the oscillator start its fuses select, 65 ms
+and 16K + 14 clocks with the crystal of the three boards, 64 ms and 14 clocks on
+the RC oscillator of the ATtiny chips. Time passes, no instruction runs, no
+peripheral has a clock, and the byte of EEPROM a reset found under way is
+completed. avr_startup_delay(1) before avr_load() turns it on; it is off in a new
+core, where the program starts with the first cycle. avr_in_startup() tells
+whether the chip still waits.
+
 The expanded Jumperly ATmega32U4 profile shares the scheduled ADC,
 USART FIFO/ninth-bit and reset/watchdog paths where the silicon permits.
 Its distinct MUX5/AREF/2.56 V/differential ADC, comparator, DIDR, USART1,
@@ -98,6 +107,6 @@ Reduction and Power-down sleep modes. avr_set_fuse_low() selects the low fuse
 before loading (0x62: 1 MHz RC/8, 0xE2: 8 MHz RC, 0xF1: 16 MHz PLL). PB5 stays
 RESET with its pull-up; SPM has no effect, as with the factory SELFPRGEN fuse.
 Fuse programming other than that low fuse, BOD (BODS and BODSE are only
-stored), debugWIRE, external clocks, oscillator start-up and PLL lock times are
-outside the model. The I2C and SPI paths to transaction-level parts are host-side pin
+stored), debugWIRE, external clocks, the oscillator start on a wake-up and PLL
+lock times are outside the model. The I2C and SPI paths to transaction-level parts are host-side pin
 bridges in the monorepo, not part of the core.
