@@ -55,8 +55,7 @@ void atmega32u4_t::st_handle_pin(
 {
     if(cpu.is_2560() && ptr == 0x32) x &= 0x3f;
     cpu.data[ptr + 2] ^= x;
-    if(!cpu.is_2560() && ptr == reg::addr::PINC)
-        cpu.data[reg::addr::PINC] = cpu.data[reg::addr::PORTC];
+    if(ptr == reg::addr::PINC) cpu.latch_to_pinc();
 }
 
 void atmega32u4_t::mega_ext_st(atmega32u4_t& cpu, uint16_t ptr, uint8_t x)
@@ -79,8 +78,7 @@ void atmega32u4_t::st_handle_port(
     atmega32u4_t& cpu, uint16_t ptr, uint8_t x)
 {
     cpu.data[ptr] = x;
-    if(ptr == reg::addr::PORTC)
-        cpu.data[reg::addr::PINC] = x;
+    if(ptr == reg::addr::PORTC) cpu.latch_to_pinc();
     if(ptr == reg::addr::PORTD && cpu.twi_adapter)
         cpu.twi_adapter->sync_bus_lines();
 }

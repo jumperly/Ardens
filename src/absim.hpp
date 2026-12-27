@@ -762,7 +762,7 @@ struct atmega32u4_t
     void* jumperly_owner = nullptr;
     uint64_t jumperly_instructions = 0;
     // Grows with everything that can change what the pads show or what the
-    // input path makes of them: a store into an I/O register, a peripheral
+    // input path makes of them: a store into an I/O register (st), a peripheral
     // event, a change of the sleep mode, a change by the host. While it stands
     // still the host keeps the pad states it has worked out (avr.cpp).
     uint32_t jumperly_pad_epoch = 0;
@@ -993,9 +993,13 @@ struct atmega32u4_t
             data[ptr] = x;
             return;
         }
-        // Every I/O register but the stack pointer and SREG.
+        // Every I/O register but the stack pointer and SREG, the USB
+        // controller of the ATmega32U4, whose pads are no GPIO, and a DDRx or
+        // PORTx (up to PORTG, 0x34) that is given the value it has.
         if(ptr < sram_start() && ptr >= 0x20 &&
-           (ptr < reg::addr::SPL || ptr > reg::addr::SREG))
+           (ptr < reg::addr::SPL || ptr > reg::addr::SREG) &&
+           !(ptr <= 0x34 && (ptr - 0x20) % 3 != 0 && data[ptr] == x) &&
+           !(is_32u4() && ptr >= reg::addr::UHWCON && ptr <= reg::addr::UEINT))
             ++jumperly_pad_epoch;
         if(ptr < st_handlers.size())
         {
@@ -1248,6 +1252,12 @@ struct atmega32u4_t
     void merge_instrs();
     size_t addr_to_disassembled_index(uint32_t addr);
 
+    // Port C of an Arduboy only drives its speaker, so PINC follows the latch.
+    // A host works PINC out from the pads, as every PINx (avr.cpp).
+    void latch_to_pinc()
+    {
+        if(jumperly_owner == nullptr) data[reg::addr::PINC] = data[reg::addr::PORTC];
+    }
     static void st_handle_pin(atmega32u4_t& cpu, uint16_t ptr, uint8_t x);
     static void mega_ext_st(atmega32u4_t&, uint16_t, uint8_t);
     static void st_handle_ddrd(atmega32u4_t& cpu, uint16_t ptr, uint8_t x);

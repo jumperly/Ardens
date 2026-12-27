@@ -84,6 +84,14 @@ completed. avr_startup_delay(1) before avr_load() turns it on; it is off in a ne
 core, where the program starts with the first cycle. avr_in_startup() tells
 whether the chip still waits.
 
+avr_reset() takes the flags the reset leaves in MCUSR: 1 a power-on, which loses
+the SRAM, 2 the RESET pin, 4 a brown-out, which keeps the SRAM. avr_set_fuse_high()
+selects BOOTRST and BOOTSZ of an ATmega before avr_load(): the host of the
+Leonardo programs 0xD8 and loads the Caterina bootloader into the last 4 KiB of the
+flash with the sketch, so every reset starts there, as on the board. Without that
+call a program starts at address 0. The brown-out detector itself is the host's:
+it holds the chip while the supply is too low.
+
 The expanded Jumperly ATmega32U4 profile shares the scheduled ADC,
 USART FIFO/ninth-bit and reset/watchdog paths where the silicon permits.
 Its distinct MUX5/AREF/2.56 V/differential ADC, comparator, DIDR, USART1,

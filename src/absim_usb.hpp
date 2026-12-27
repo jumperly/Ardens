@@ -550,6 +550,10 @@ static void usb_control_txini_cleared(atmega32u4_t& cpu)
     {
         usb_clear_fifo(ep0);
         usb_finish_control_transfer(cpu);
+        // The host has taken the zero-length packet: the bank is free again.
+        // LUFA waits for that before it takes the address on (Caterina).
+        ep0.ueintx |= reg::bit::UEINTX::TXINI | reg::bit::UEINTX::FIFOCON;
+        usb_update_endpoint_interrupts(cpu);
         return;
     }
 

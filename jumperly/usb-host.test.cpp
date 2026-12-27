@@ -92,6 +92,26 @@ static void descriptor_and_hid_in()
     assert(cpu.usb_host_read(3, result, sizeof(result)) == -1);
 }
 
+// "TXINI: set by hardware to signal that the current bank is free and can be
+// filled" (7766J, UEINTX). LUFA waits for it after the status stage of
+// SET_ADDRESS, before it takes the address on (the Caterina bootloader): left
+// clear until the next SETUP, that request comes into the wait and is stalled.
+static void control_status_in_frees_the_bank()
+{
+    auto storage = std::make_unique<atmega32u4_t>();
+    auto& cpu = *storage;
+    attach(cpu);
+    endpoint(cpu, 0, 0, 0x30); // EP0, 64 bytes.
+    usb_start_control_transfer(
+        cpu, { 0x00, 0x05, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00 }, nullptr, 0);
+    assert(cpu.ld(u::addr::UEINTX) & u::bit::UEINTX::RXSTPI);
+    cpu.st(u::addr::UEINTX, uint8_t(~u::bit::UEINTX::RXSTPI));
+    assert(cpu.ld(u::addr::UEINTX) & u::bit::UEINTX::TXINI);
+    cpu.st(u::addr::UEINTX, uint8_t(~u::bit::UEINTX::TXINI)); // The zero-length status packet.
+    assert(!cpu.usb.control.active);
+    assert(cpu.ld(u::addr::UEINTX) & u::bit::UEINTX::TXINI);
+}
+
 static void composite_cdc_hid_descriptor()
 {
     auto storage = std::make_unique<atmega32u4_t>();
@@ -407,6 +427,8 @@ int main()
     endpoint_sizes();
     std::cout << "descriptor and HID IN\n" << std::flush;
     descriptor_and_hid_in();
+    std::cout << "status stage of a control write\n" << std::flush;
+    control_status_in_frees_the_bank();
     std::cout << "composite CDC/HID descriptor\n" << std::flush;
     composite_cdc_hid_descriptor();
     std::cout << "HID OUT and suspend\n" << std::flush;

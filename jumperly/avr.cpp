@@ -116,7 +116,9 @@ struct Avr {
         if(cpu.is_32u4()) inputs[17] = 1;
         analog_mv.fill(-1);
         cpu.fuse_lo = 0xff;
-        cpu.fuse_hi = cpu.is_32u4() ? 0xd9 : 0xdf; // Direct application reset.
+        // BOOTRST not programmed: the application starts at every reset. A
+        // board with a bootloader programs it (avr_set_fuse_high).
+        cpu.fuse_hi = cpu.is_32u4() ? 0xd9 : 0xdf;
         cpu.fuse_ext = cpu.is_32u4() ? 0xcb : 0xfd;
         cpu.lock = 0xff;
         if(cpu.is_tiny13a()) {
@@ -1761,11 +1763,18 @@ int avr_load(Avr* a, const uint8_t* data, uint32_t len) {
     std::fill(a->xmem_sram.begin(), a->xmem_sram.end(), uint8_t(0));
     return 1;
 }
-void avr_reset(Avr* a, uint32_t power_on) {
-    a->cpu.soft_reset(power_on != 0);
-    a->cpu.data[addr::MCUSR] |= power_on ? reg::bit::MCUSR::PORF : reg::bit::MCUSR::EXTRF;
+// `cause`: the flags of MCUSR the reset sets - PORF (1) a power-on, which loses
+// the SRAM, EXTRF (2) the RESET pin, BORF (4) a brown-out, which keeps it. A
+// RESET still low when the supply came up adds its flag to that of the
+// power-on. 0 is the RESET pin.
+void avr_reset(Avr* a, uint32_t cause) {
+    const uint8_t flags = uint8_t(cause) & (reg::bit::MCUSR::PORF |
+        reg::bit::MCUSR::EXTRF | reg::bit::MCUSR::BORF);
+    const bool power_on = (flags & reg::bit::MCUSR::PORF) != 0;
+    a->cpu.soft_reset(power_on);
+    a->cpu.data[addr::MCUSR] |= flags != 0 ? flags : reg::bit::MCUSR::EXTRF;
     a->reset_ports();
-    a->begin_startup(power_on != 0);
+    a->begin_startup(power_on);
     // External SRAM is powered from the board 5 V rail: it keeps its contents
     // over a warm reset and is cleared like internal SRAM after power loss.
     if(power_on) std::fill(a->xmem_sram.begin(), a->xmem_sram.end(), uint8_t(0));
@@ -1859,6 +1868,18 @@ int avr_set_fuse_low(Avr* a, uint32_t value) {
     return 1;
 }
 uint32_t avr_fuse_high(Avr* a) { return a->cpu.fuse_hi; }
+// The high fuse of an ATmega on a board with a bootloader: BOOTRST and
+// BOOTSZ1:0 (bits 2:0, 7766J Table 28-4; the same in the ATmega328P and the
+// ATmega2560) select where the chip starts after a reset. 0 for another bit, a
+// tiny chip or a loaded program (avr_set_fuse_low).
+int avr_set_fuse_high(Avr* a, uint32_t value) {
+    if(a->cpu.is_tiny() || a->cpu.program_loaded) return 0;
+    if((value ^ a->cpu.fuse_hi) & ~uint32_t(7)) return 0;
+    a->cpu.fuse_hi = uint8_t(value);
+    a->cpu.soft_reset(true);
+    a->reset_ports();
+    return 1;
+}
 uint32_t avr_signature_byte(Avr* a, uint32_t index) {
     return index < 3 ? a->cpu.signature_byte(uint8_t(index)) : 0;
 }

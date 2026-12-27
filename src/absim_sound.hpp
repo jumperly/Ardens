@@ -16,8 +16,7 @@ void atmega32u4_t::sound_st_handler_ddrc(atmega32u4_t& cpu, uint16_t ptr, uint8_
         cpu.sound_enabled = e;
     }
     cpu.data[ptr] = x;
-    if(ptr == reg::addr::DDRC)
-        cpu.data[reg::addr::PINC] = cpu.data[reg::addr::PORTC];
+    if(ptr == reg::addr::DDRC) cpu.latch_to_pinc();
 }
     
 ARDENS_FORCEINLINE void atmega32u4_t::update_sound()
