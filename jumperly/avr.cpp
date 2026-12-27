@@ -1842,6 +1842,11 @@ void avr_startup_delay(Avr* a, uint32_t on) {
 // Whether the chip still waits that time: its program has not started and
 // reads no pin.
 uint32_t avr_in_startup(Avr* a) { return a->startup_left != 0; }
+// Whether the chip of a board with a bootloader (BOOTRST programmed) is in its
+// boot section: the bootloader runs, or will at the end of the start-up time.
+uint32_t avr_in_boot_section(Avr* a) {
+    return a->cpu.BOOTRST() && a->cpu.pc >= a->cpu.bootloader_address();
+}
 void avr_usb_vbus(Avr* a, uint32_t connected, uint32_t signal_transition) {
     if(!a->cpu.is_32u4()) return;
     a->cpu.set_usb_vbus(connected != 0, signal_transition != 0);
