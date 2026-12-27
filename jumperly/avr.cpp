@@ -107,6 +107,24 @@ struct Avr {
     // instruction runs, no peripheral has a clock, the pins stay released.
     bool startup_delay = false;
     uint64_t startup_left = 0;
+    // What the supply current of the chip depends on. Each use has a counter of
+    // the cycles of the undivided clock it has lasted (avr_use_cycles); the host,
+    // which knows the supply, turns them into a current.
+    enum Use : uint32_t {
+        USE_RUN = 0,
+        USE_SLEEP = 1, // + the mode by its SM bits, 0 to 7
+        USE_STARTUP = 9,
+        // The tiny chips alone, a board with an ATmega takes many times more
+        // than these: what is on beside the CPU, in a sleep mode as well.
+        USE_ADC = 10,
+        USE_WATCHDOG = 11,
+        USE_COMPARATOR = 12,
+        USE_MODULE = 13, // + the PRR bit of a module that has its clock
+        USES = 17,
+    };
+    std::array<uint64_t,USES> use_cycles{};
+    uint32_t use_set = 0;
+    uint64_t use_since = 0;
     explicit Avr(avr_device_t device = avr_device_t::atmega32u4) {
         cpu.device = device;
         inputs.fill(2);
@@ -320,6 +338,40 @@ struct Avr {
         // Resume only due peripheral events. A second request at the same cycle can
         // be serviced by the host before the next instruction runs.
         cpu.advance_peripherals();
+    }
+    // The uses of this moment, one bit each.
+    uint32_t uses() const {
+        const bool asleep = cpu.sleep328p;
+        const uint32_t state = startup_left != 0 ? uint32_t(USE_STARTUP) :
+            asleep ? USE_SLEEP + cpu.sleep328p_mode : uint32_t(USE_RUN);
+        uint32_t set = 1u << state;
+        // What a chip takes in reset is told as a whole (2586Q Figure 22-51).
+        if(!cpu.is_tiny() || state == USE_STARTUP) return set;
+        const tiny_regs_t& t = cpu.tiny();
+        if(cpu.data[t.adcsra] & 0x80) set |= 1u << USE_ADC; // ADEN
+        if(cpu.data[t.wdtcr] & 0x48) set |= 1u << USE_WATCHDOG; // WDTIE, WDE
+        // ACD is 0; Power-down turns the comparator off by itself (2586Q 7.4.2).
+        if(!(cpu.data[t.acsr] & 0x80) && !(asleep && cpu.sleep328p_mode == 2))
+            set |= 1u << USE_COMPARATOR;
+        // Without clkI/O, in the modes below Idle, no module has a clock, but for
+        // the ADC: what that one takes there is all in USE_ADC.
+        if(state == USE_RUN || state == USE_SLEEP)
+            set |= uint32_t(~cpu.data[t.prr] & t.prr_mask) << USE_MODULE;
+        return set;
+    }
+    // Puts the time since the last call down to the uses it has had.
+    void settle_uses() {
+        const uint64_t lasted = oscillator_cycles - use_since;
+        if(lasted == 0) return;
+        use_since = oscillator_cycles;
+        for(uint32_t use = 0; use < USES; ++use)
+            if((use_set >> use) & 1) use_cycles[use] += lasted;
+    }
+    void watch_uses() {
+        const uint32_t now = uses();
+        if(now == use_set) return;
+        settle_uses();
+        use_set = now;
     }
     // "After all reset sources have gone inactive, a delay counter is invoked,
     // stretching the internal reset" (DS40002061B 11.1, p. 56; the same words in
@@ -1714,6 +1766,7 @@ struct Avr {
         const auto before = outputs();
         const auto pwm_before = pwms();
         while(!halted && oscillator_cycles - start < budget) {
+            watch_uses();
             if(startup_left != 0) {
                 pass_startup(budget - (oscillator_cycles - start));
                 continue;
@@ -1816,6 +1869,13 @@ uint32_t avr_usb_host_write(Avr* a, uint32_t endpoint, uint8_t const* bytes, uin
     return a->cpu.usb_host_write(uint8_t(endpoint), bytes, uint16_t(length)) ? 1u : 0u;
 }
 double avr_cycles(Avr* a) { return double(a->oscillator_cycles); }
+// How many of these cycles the chip has spent at `use` (Avr::Use) since it was
+// made.
+double avr_use_cycles(Avr* a, uint32_t use) {
+    if(use >= Avr::USES) return 0;
+    a->settle_uses();
+    return double(a->use_cycles[use]);
+}
 double avr_instructions(Avr* a) { return double(a->cpu.jumperly_instructions); }
 uint32_t avr_program_size(Avr* a) { return uint32_t(a->cpu.program_size()); }
 uint32_t avr_data_size(Avr* a) { return uint32_t(a->cpu.data_size()); }
@@ -2013,6 +2073,7 @@ uint32_t avr_run(Avr* a, uint32_t budget) {
     const Avr::PadView before = a->pad_view();
     auto spi_abort_before = a->spi_master_abort_epoch;
     while(!a->halted && a->oscillator_cycles-start < budget) {
+        a->watch_uses();
         if(a->startup_left != 0) {
             a->pass_startup(budget - (a->oscillator_cycles - start));
             continue;
