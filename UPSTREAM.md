@@ -92,6 +92,23 @@ flash with the sketch, so every reset starts there, as on the board. Without tha
 call a program starts at address 0. The brown-out detector itself is the host's:
 it holds the chip while the supply is too low.
 
+On a supply too low for its clock an ATtiny reads its memories wrong, as the real
+chip does. The host knows the supply: avr_late_lines(chip, clkps, rising, kept)
+gives, for one setting of CLKPS, how many losses there are on the average for one
+line and one read, of a line that has to rise to 1 and of one that was up in the
+word before. A lost line reads 0. This goes for both words of an instruction and
+for what LD, LDD, LDS, POP, RET and RETI bring from the SRAM; LPM, I/O, registers,
+arithmetic and addresses hold much longer and are left alone. The losses come at
+random, from a generator that belongs to the chip: avr_seed() sets it, a reset does
+not, so one run is like another. From the first lost line to the next reset
+(avr_derailed()) a word that is no instruction, erased flash among it, runs as a
+NOP, and the program counter goes round at the end of the flash. In a program that
+has been read right such a word stops the core, as before. avr_lines_lost() counts
+the lines. With all rates 0 the core runs its plain step, cycle for cycle as
+without all this; atmega32u4_t::decode_words() was split from decode() for it. The
+ATmega chips refuse the call. The volts, their sources and the reasons are in
+packages/parts/src/boards/support/docs/avr-low-supply-facts.md of the monorepo.
+
 The expanded Jumperly ATmega32U4 profile shares the scheduled ADC,
 USART FIFO/ninth-bit and reset/watchdog paths where the silicon permits.
 Its distinct MUX5/AREF/2.56 V/differential ADC, comparator, DIDR, USART1,

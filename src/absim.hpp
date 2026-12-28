@@ -1249,6 +1249,9 @@ struct atmega32u4_t
     bool program_loaded;
     bool decoded;
     void decode();
+    // The instruction in the words w0 and w1 (the second only counts for one of
+    // two words), as this device knows it.
+    avr_instr_t decode_words(uint16_t w0, uint16_t w1) const;
     void merge_instrs();
     size_t addr_to_disassembled_index(uint32_t addr);
 

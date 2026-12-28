@@ -1,5 +1,6 @@
 #include "absim_atmega32u4.hpp"
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
@@ -125,6 +126,56 @@ struct Avr {
     std::array<uint64_t,USES> use_cycles{};
     uint32_t use_set = 0;
     uint64_t use_since = 0;
+    // A supply too low for the clock, on a tiny chip (avr_late_lines). What the
+    // flash and the SRAM give comes on lines that have to be up at 1 by the end
+    // of the period. One that is late reads 0: first those that were 0 in the
+    // word before, with still less supply the others as well (FDTC 2011,
+    // doi:10.1109/FDTC.2011.9; the volts are the host's).
+    struct LateLines {
+        // More losses for one line than any wait drawn (`draw`) lets pass.
+        static constexpr double CERTAIN = 64;
+        // The mean number of losses for one line and one read, by CLKPS: of a
+        // line that has to rise, and of one that was up.
+        std::array<double,9> rising{};
+        std::array<double,9> kept{};
+        // Some rate above is not 0, or the program has gone wrong: the chip runs
+        // by step_unsound() then, and by the plain step of the core without.
+        bool unsound = false;
+        bool possible = false;
+        // A line has been lost since the last reset. Nothing but a reset puts
+        // the program right.
+        bool derailed = false;
+        uint64_t lost = 0; // since the chip was made
+        // The losses still to pass, on the average, before the next one. The
+        // chance is the chip's own, not of the host: one run is like another.
+        uint64_t random = 0;
+        double wait = 0;
+        // The last word of the flash that was on the lines, and the address of the one
+        // after it, which is fetched while the instruction runs.
+        uint16_t word = 0;
+        uint32_t next = 0;
+        LateLines() { wait = draw(); }
+        // Exponentially distributed with the mean of 1 (splitmix64, 53 bits): at
+        // most 36.8.
+        double draw() {
+            random += 0x9e3779b97f4a7c15u;
+            uint64_t z = random;
+            z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9u;
+            z = (z ^ (z >> 27)) * 0x94d049bb133111ebu;
+            z ^= z >> 31;
+            return -std::log(double((z >> 11) + 1) * 0x1p-53);
+        }
+        void seed(uint32_t value) {
+            random = value;
+            wait = draw();
+        }
+        void judge() { unsound = possible || derailed; }
+        // The instruction at `pc` runs.
+        void fetched(uint32_t pc, bool two_words, uint32_t mask) {
+            next = (pc + (two_words ? 2 : 1)) & mask;
+        }
+    };
+    LateLines late;
     explicit Avr(avr_device_t device = avr_device_t::atmega32u4) {
         cpu.device = device;
         inputs.fill(2);
@@ -449,6 +500,10 @@ struct Avr {
             alt_sync_last_cycle = cpu.cycle_count;
             serial_pos = 0;
             halted = false;
+            late.derailed = false;
+            late.word = 0;
+            late.next = 0;
+            late.judge();
             cpu.serial_bytes.clear();
             usb_rx.clear();
             refresh_tiny_inputs();
@@ -1759,6 +1814,99 @@ struct Avr {
         }
         return view;
     }
+    uint16_t program_word(uint32_t address) const {
+        const uint32_t at = (address & cpu.pc_mask()) * 2;
+        return uint16_t(cpu.prog[at] | (cpu.prog[at + 1] << 8));
+    }
+    // `word` as the chip reads it from lines that have `before` on them.
+    uint16_t read_lines(uint16_t word, uint16_t before) {
+        const unsigned clkps = std::min<unsigned>(cpu.data[cpu.tiny().clkpr] & 15, 8);
+        const double rising = late.rising[clkps], kept = late.kept[clkps];
+        if(rising == 0 && kept == 0) return word;
+        uint16_t read = word;
+        for(uint16_t left = word; left != 0; left &= uint16_t(left - 1)) {
+            const uint16_t line = uint16_t(left & -left);
+            const double losses = (before & line) ? kept : rising;
+            if(losses < late.wait) {
+                late.wait -= losses;
+                continue;
+            }
+            read &= uint16_t(~line);
+            ++late.lost;
+            if(losses < LateLines::CERTAIN) late.wait = late.draw();
+        }
+        if(read != word) {
+            late.derailed = true;
+            late.judge();
+        }
+        return read;
+    }
+    // What an instruction has just loaded from the SRAM loses its late lines on
+    // the way: a register, or the return address. What the data bus had on it
+    // before is not known and taken as 0.
+    void read_loaded(avr_instr_t const& i) {
+        uint8_t loaded = 0;
+        switch(i.func) {
+        case INSTR_RET:
+        case INSTR_RETI:
+            cpu.pc = read_lines(uint16_t(cpu.pc), 0);
+            return;
+        case INSTR_LDS:
+            loaded = i.dst;
+            break;
+        case INSTR_LDD_Y:
+        case INSTR_LDD_Z:
+        case INSTR_LD_X:
+        case INSTR_LD_Y:
+        case INSTR_LD_Z:
+        case INSTR_LD_X_INC:
+        case INSTR_LD_Y_INC:
+        case INSTR_LD_Z_INC:
+        case INSTR_LD_X_DEC:
+        case INSTR_LD_Y_DEC:
+        case INSTR_LD_Z_DEC:
+        case INSTR_POP:
+            loaded = i.src;
+            break;
+        default:
+            return;
+        }
+        if(cpu.just_read >= cpu.sram_start() && cpu.just_read < cpu.data_size())
+            cpu.data[loaded] = uint8_t(read_lines(cpu.data[loaded], 0));
+    }
+    // One step of a chip that may read its memories wrong, or whose program has
+    // gone wrong since the last reset. Without a lost line it is the plain step.
+    // The arithmetic, the addresses, LPM and the registers hold much longer.
+    void step_unsound() {
+        if(!cpu.advance_peripherals()) return;
+        if(!cpu.active) {
+            cpu.advance_cycle(); // Asleep, or on the way to an interrupt.
+            return;
+        }
+        const uint32_t pc = cpu.pc;
+        const uint16_t first = program_word(pc), second = program_word(pc + 1);
+        // A jump and an interrupt throw the word away that was fetched after the
+        // last instruction.
+        const uint16_t before = pc == late.next ? late.word : program_word(late.next);
+        const uint16_t opcode = read_lines(first, before);
+        avr_instr_t i = opcode == first ? cpu.decoded_prog[pc] : cpu.decode_words(opcode, second);
+        const bool two_words = instr_is_two_words(i);
+        if(two_words) {
+            const uint16_t operand = read_lines(second, first);
+            if(operand != second) i = cpu.decode_words(opcode, operand);
+        }
+        late.word = two_words ? second : first;
+        late.fetched(pc, two_words, cpu.pc_mask());
+        // What is no instruction, erased flash among it, runs as a NOP. In a
+        // program that has been read right it is a fault of the firmware and
+        // stops the core (AB_UNKNOWN_INSTR).
+        if(i.func == INSTR_UNKNOWN && late.derailed) i.func = INSTR_NOP;
+        const avr_instr_t stored = cpu.decoded_prog[pc];
+        cpu.decoded_prog[pc] = i;
+        cpu.advance_cycle();
+        cpu.decoded_prog[pc] = stored;
+        read_loaded(i);
+    }
     uint32_t run_tiny(uint32_t budget) {
         if(!cpu.RSTDISBL() && inputs[5] == 0) return 0;
         if(!cpu.program_loaded || pending != NONE) return 0;
@@ -1776,7 +1924,8 @@ struct Avr {
             refresh_tiny_comparator();
             const uint64_t previous = cpu.cycle_count;
             const uint32_t divider = cpu.clock_divider();
-            cpu.advance_cycle();
+            if(late.unsound) step_unsound();
+            else cpu.advance_cycle();
             const uint64_t elapsed = cpu.cycle_count - previous;
             oscillator_cycles += elapsed * divider;
             if(cpu.autobreaks.test(AB_UNKNOWN_INSTR) || cpu.autobreaks.test(AB_OOB_PC) ||
@@ -1873,6 +2022,41 @@ uint32_t avr_usb_host_write(Avr* a, uint32_t endpoint, uint8_t const* bytes, uin
     if(!a->cpu.is_32u4() || endpoint >= 7 || length > 512) return 0;
     return a->cpu.usb_host_write(uint8_t(endpoint), bytes, uint16_t(length)) ? 1u : 0u;
 }
+// A supply too low for the clock, on a tiny chip: at the CLKPS setting `clkps` (0
+// to 8) a line of the flash or the SRAM that has to rise to 1 is lost, and reads
+// 0, `rising` times on the average for one line and one read, one that was up in
+// the word before `kept` times (Avr::LateLines). The host, which knows the
+// supply, tells it anew when that changes; a new chip loses none. 0 for an
+// ATmega and for a reserved setting.
+uint32_t avr_late_lines(Avr* a, uint32_t clkps, double rising, double kept) {
+    if(!a->cpu.is_tiny() || clkps >= a->late.rising.size()) return 0;
+    const auto rate = [](double losses) {
+        return losses > 0 ? std::min(losses, Avr::LateLines::CERTAIN) : 0.0;
+    };
+    a->late.rising[clkps] = rate(rising);
+    a->late.kept[clkps] = rate(kept);
+    const auto some = [](double losses) { return losses != 0; };
+    const bool possible = std::any_of(a->late.rising.begin(), a->late.rising.end(), some) ||
+        std::any_of(a->late.kept.begin(), a->late.kept.end(), some);
+    if(possible && !a->late.unsound) {
+        // The plain step keeps no account of the lines: the last instruction
+        // tells what is on them.
+        const uint32_t ran = a->cpu.executing_instr_pc & a->cpu.pc_mask();
+        a->late.fetched(ran, instr_is_two_words(a->cpu.decoded_prog[ran]), a->cpu.pc_mask());
+        a->late.word = a->program_word(a->late.next - 1);
+    }
+    a->late.possible = possible;
+    a->late.judge();
+    return 1;
+}
+// Whether a line has been lost since the last reset: the program has gone wrong,
+// whatever the supply does now.
+uint32_t avr_derailed(Avr* a) { return a->late.derailed; }
+// How many lines the chip has lost since it was made.
+double avr_lines_lost(Avr* a) { return double(a->late.lost); }
+// Where the chances of this chip begin (0 in a new one): the same seed, the same
+// run. A reset leaves them where they are.
+void avr_seed(Avr* a, uint32_t seed) { a->late.seed(seed); }
 double avr_cycles(Avr* a) { return double(a->oscillator_cycles); }
 // How many of these cycles the chip has spent at `use` (Avr::Use) since it was
 // made.

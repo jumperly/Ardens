@@ -3278,3 +3278,332 @@ test('ATtiny85: the start-up time runs from the release of RESET', async () => {
     assert.equal(e.avr_gpio_state(a, 0), 1);
   });
 });
+
+// avr_late_lines: a supply too low for the clock. The words of the flash and the bytes of the SRAM come
+// on lines that have to be up by the end of the period; the ones that are late read 0. First those that
+// were 0 in the word before (`rising`), at a still lower supply the others too (`kept`). The host gives
+// both as the mean number of losses for one line and one read, by the CLKPS setting. Sources:
+// packages/parts/src/boards/support/docs/avr-low-supply-facts.md of the Jumperly monorepo.
+const ALWAYS = 1e9;
+/** The low fuse of the ATtiny85 for 8 MHz: CLKPS is 0, one cycle of the source is one of the CPU. */
+const RC_8_MHZ = 0xe2;
+const lds = (d, address) => [0x9000 | (d << 4), address];
+const sts = (address, r) => [0x9200 | (r << 4), address];
+const setTo = (d, value) => [ldi(16, value), 0x2c00 | ((d & 0x10) << 4) | 0x0200 | ((d & 0x0f) << 4)]; // MOV d, r16
+const ones = (word) => word.toString(2).replaceAll('0', '').length;
+const [LD_X, POP, MARK] = [0x900c, 0x900f, sbi(T85.DDRB, 0)];
+
+/**
+ * Runs `clean` with no losses, which ends with `MARK`, and then the first instructions of `late` with the
+ * rates given, `steps` of them.
+ */
+async function withLate(clean, late, { rising = ALWAYS, kept = 0, steps = 1 }, check) {
+  await withTiny85([...clean, MARK, ...late], (e, a) => {
+    e.avr_run(a, 1000); // Up to the change of the pin.
+    assert.equal(e.avr_gpio_state(a, 0), 1);
+    assert.equal(e.avr_late_lines(a, 0, rising, kept), 1);
+    for (let i = 0; i < steps; i++) e.avr_run(a, 1);
+    check(e, a);
+  }, undefined, RC_8_MHZ);
+}
+const reg = (e, a, d) => e.avr_data_read(a, d);
+
+test('late lines: a word loses the ones that were 0 in the word before', async () => {
+  // Balasch et al., FDTC 2011, figure 10: after BREQ PC+2 that is not taken, SER R26 comes at 45 ns as
+  // LDI R16, 0x09, which is 0xEFAF AND 0xF009.
+  const [BREQ, SER_R26] = [0xf009, 0xefaf];
+  const clean = [ldi(16, 0x55), ldi(26, 0x11)];
+  await withTiny85([...clean, MARK, BREQ, SER_R26, sbi(T85.DDRB, 1), LOOP], (e, a) => {
+    e.avr_run(a, 1000);
+    e.avr_run(a, 1); // BREQ
+    e.avr_late_lines(a, 0, ALWAYS, 0);
+    e.avr_run(a, 1);
+    assert.equal(reg(e, a, 16), 0x09);
+    assert.equal(reg(e, a, 26), 0x11);
+    assert.equal(e.avr_lines_lost(a), ones(SER_R26 & ~BREQ));
+    assert.equal(e.avr_derailed(a), 1);
+    // The supply is back: the next words are right again.
+    e.avr_late_lines(a, 0, 0, 0);
+    e.avr_run(a, 1000);
+    assert.equal(e.avr_gpio_state(a, 1), 1);
+    assert.equal(e.avr_derailed(a), 1);
+  }, undefined, RC_8_MHZ);
+});
+
+test('late lines: with the lines that were up lost as well a word is 0, a NOP', async () => {
+  const clean = [ldi(16, 0x55), ldi(26, 0x11)];
+  await withLate(clean, [0xefaf, 0xefaf, 0xefaf, LOOP], { kept: ALWAYS, steps: 3 }, (e, a) => {
+    assert.equal(reg(e, a, 16), 0x55);
+    assert.equal(reg(e, a, 26), 0x11);
+    assert.equal(e.avr_lines_lost(a), 3 * ones(0xefaf));
+  });
+});
+
+test('late lines: the second word of an instruction goes by the first, a lost first word sets it free', async () => {
+  // 0x9760, SBIW r28, 16, has every one of STS (0x9300) and of the address 0x0160: the opcode comes whole,
+  // of the address only 0x0100, which the opcode has too.
+  await withLate([ldi(16, 0xa5)], [0x9760, ...sts(0x0160, 16), LOOP], { rising: 0 }, (e, a) => {
+    e.avr_late_lines(a, 0, ALWAYS, 0);
+    e.avr_run(a, 1);
+    assert.equal(e.avr_data_read(a, 0x0160), 0);
+    assert.equal(e.avr_data_read(a, 0x0100), 0xa5);
+  });
+  // After a NOP nothing is left of the opcode, and its address runs as an instruction: 0x1100 is CPSE
+  // r16, r0, all its ones being in 0x9300. The two are equal, so LDI r17 is passed over.
+  await withLate(
+    [ldi(16, 7), 0x2e00, ldi(17, 1)], [NOP, ...sts(0x1100, 16), ldi(17, 2), LOOP],
+    { rising: 0 }, (e, a) => {
+      e.avr_late_lines(a, 0, ALWAYS, 0);
+      e.avr_run(a, 1);
+      e.avr_late_lines(a, 0, 0, 0);
+      e.avr_run(a, 1000);
+      assert.equal(reg(e, a, 0), 7);
+      assert.equal(reg(e, a, 17), 1);
+    });
+});
+
+test('late lines: what SRAM gives loses its ones, registers and I/O do not', async () => {
+  const store = [ldi(16, 0xa5), ...sts(0x0110, 16), ldi(27, 1), ldi(26, 0x10), ldi(29, 1), ldi(28, 0x0f)];
+  const cases = [
+    // The same instruction twice, the first with no losses: the second comes whole.
+    ['LD', store, 0, [LD_X | (17 << 4), LD_X | (17 << 4)]],
+    ['LDD', store, 0, [0x8009 | (17 << 4), 0x8009 | (17 << 4)]], // Y + 1
+    // 0x9710 is SBIW r26, 0 and has every one of LDS r17; the address 0x0110 has none the opcode lacks.
+    ['LDS', store, 0, [0x9710, ...lds(17, 0x0110)]],
+    ['POP', [...store, ...sts(0x0111, 16), ldi(16, 1), out(T85.SPH, 16), ldi(16, 0x0f), out(T85.SPL, 16)],
+      0, [POP | (17 << 4), POP | (17 << 4)]],
+    ['LD of a register', [ldi(18, 0xa5), ldi(27, 0), ldi(26, 18)], 0xa5, [LD_X | (17 << 4), LD_X | (17 << 4)]],
+    ['LD of an I/O register', [ldi(16, 0xa5), out(T85.GPIOR0, 16), ldi(27, 0), ldi(26, T85.GPIOR0 + 0x20)],
+      0xa5, [LD_X | (17 << 4), LD_X | (17 << 4)]],
+  ];
+  for (const [name, clean, expected, late] of cases)
+    await withLate(clean, [...late, LOOP], { rising: 0 }, (e, a) => {
+      if (name !== 'LDS') assert.equal(reg(e, a, 17), 0xa5, `${name}, right`);
+      e.avr_late_lines(a, 0, ALWAYS, 0);
+      e.avr_run(a, 1);
+      assert.equal(reg(e, a, 17), expected, name);
+      assert.equal(e.avr_derailed(a), expected === 0 ? 1 : 0, name);
+    });
+});
+
+test('late lines: a return address loses its ones on the way from the stack', async () => {
+  // DEC r16 (0x950A) has every one of RET (0x9508). MARK is the word 2, the RCALL to the word 0x10 the
+  // word 3, so the address on the stack is 4; without its one the chip goes back to 0.
+  const words = place([0, [ldi(16, 9), ldi(17, 0), MARK, rcall(12), LOOP]], [0x10, [0x950a, RET]]);
+  await withTiny85(words, (e, a) => {
+    e.avr_run(a, 1000);
+    e.avr_run(a, 1); // RCALL
+    e.avr_run(a, 1); // DEC
+    assert.equal(reg(e, a, 16), 8);
+    e.avr_late_lines(a, 0, ALWAYS, 0);
+    e.avr_run(a, 1); // RET
+    assert.equal(e.avr_lines_lost(a), 1);
+    e.avr_late_lines(a, 0, 0, 0);
+    e.avr_run(a, 1);
+    assert.equal(reg(e, a, 16), 9); // LDI r16, 9 at 0 again
+  }, undefined, RC_8_MHZ);
+});
+
+test('late lines: a jump goes by the word after it, which was fetched and thrown away', async () => {
+  // "While one instruction is being executed, the next instruction is pre-fetched" (2586Q 4.2). RJMP .-2
+  // alone never sees another word of its own; the word behind it decides whether its lines go down.
+  await withTiny85([ldi(17, 1), LOOP, 0xffff], (e, a) => {
+    e.avr_run(a, 100);
+    e.avr_late_lines(a, 0, ALWAYS, 0);
+    e.avr_run(a, 100_000);
+    assert.equal(e.avr_lines_lost(a), 0);
+  }, undefined, RC_8_MHZ);
+  await withTiny85([ldi(17, 1), LOOP, NOP, ldi(17, 2), ldi(17, 2), LOOP], (e, a) => {
+    e.avr_run(a, 100);
+    assert.equal(reg(e, a, 17), 1);
+    e.avr_late_lines(a, 0, ALWAYS, 0);
+    e.avr_run(a, 2); // The jump comes as a NOP.
+    assert.equal(e.avr_lines_lost(a), ones(LOOP));
+    e.avr_late_lines(a, 0, 0, 0);
+    e.avr_run(a, 100);
+    assert.equal(reg(e, a, 17), 2);
+  }, undefined, RC_8_MHZ);
+});
+
+test('late lines: a derailed chip runs what is no instruction as a NOP, on through the empty flash', async () => {
+  // Without a lost line such a word stops the core, as before, also where one might be lost and is not.
+  const toggle = [sbi(T85.DDRB, 0), sbi(T85.PINB, 0)];
+  for (const rising of [0, 1e-30])
+    await withTiny85(toggle, (e, a) => {
+      e.avr_late_lines(a, 0, rising, 0);
+      for (let i = 0; i < 4; i++) e.avr_run(a, 100_000);
+      assert.equal(e.avr_halted(a), 1);
+      assert.equal(e.avr_derailed(a), 0);
+    }, undefined, RC_8_MHZ);
+  await withTiny85([...toggle, 0xefaf], (e, a) => {
+    e.avr_run(a, 100);
+    e.avr_run(a, 100);
+    assert.equal(e.avr_gpio_state(a, 0), 2);
+    e.avr_late_lines(a, 0, ALWAYS, 0);
+    e.avr_run(a, 1);
+    e.avr_late_lines(a, 0, 0, 0);
+    assert.equal(e.avr_derailed(a), 1);
+    // 4096 words of flash: two SBI of 2 clocks, SER and 4093 words of nothing, then the pin again.
+    const turns = [];
+    for (let i = 0; i < 4; i++) {
+      e.avr_run(a, 100_000);
+      turns.push(e.avr_cycles(a));
+    }
+    assert.deepEqual(turns.slice(1).map((t, i) => t - turns[i]), Array(3).fill(4096 + 2));
+    assert.equal(e.avr_halted(a), 0);
+  }, undefined, RC_8_MHZ);
+});
+
+test('late lines: every reset puts the program right, the supply coming back does not', async () => {
+  const words = [sbi(T85.DDRB, 0), ldi(16, 0x08), out(T85.WDTCR, 16), LOOP, NOP];
+  const derail = (e, a) => {
+    e.avr_run(a, 100);
+    e.avr_late_lines(a, 0, ALWAYS, 0);
+    e.avr_run(a, 100);
+    e.avr_late_lines(a, 0, 0, 0);
+    e.avr_run(a, 100);
+    assert.equal(e.avr_derailed(a), 1);
+  };
+  const cures = {
+    'a power-on': (e, a) => e.avr_reset(a, 1),
+    RESET: (e, a) => {
+      e.avr_gpio_input(a, 5, 0);
+      e.avr_gpio_input(a, 5, 1);
+    },
+    // WDE without WDIE, 16 ms (2586Q Table 8-3), 128000 cycles of the 8 MHz.
+    'the watchdog': (e, a) => {
+      for (let left = 200_000; left > 0 && e.avr_derailed(a); ) left -= e.avr_run(a, left);
+      assert.equal(e.avr_data_read(a, T85.MCUSR + 0x20) & 0x08, 0x08);
+    },
+  };
+  for (const [name, cure] of Object.entries(cures))
+    await withTiny85(words, (e, a) => {
+      e.avr_run(a, 100);
+      e.avr_run(a, 100);
+      derail(e, a);
+      cure(e, a);
+      assert.equal(e.avr_derailed(a), 0, name);
+      assert.ok(e.avr_lines_lost(a) > 0);
+    }, undefined, RC_8_MHZ);
+});
+
+test('late lines: a chip that sleeps reads nothing', async () => {
+  // Power-down (2586Q Table 7-2) with a pin change on PB1 to wake it.
+  const words = [
+    ldi(16, 0x02), out(T85.PCMSK, 16), ldi(16, 0x20), out(T85.GIMSK, 16),
+    ldi(16, 0x30), out(T85.MCUCR, 16), SLEEP, ldi(17, 3), LOOP,
+  ];
+  await withTiny85(words, (e, a) => {
+    e.avr_gpio_input(a, 1, 1);
+    e.avr_run(a, 1000);
+    e.avr_late_lines(a, 0, ALWAYS, ALWAYS);
+    e.avr_run(a, 100_000);
+    assert.equal(e.avr_lines_lost(a), 0);
+    e.avr_gpio_input(a, 1, 0);
+    e.avr_run(a, 1000);
+    assert.ok(e.avr_lines_lost(a) > 0);
+    assert.equal(reg(e, a, 17), 0);
+  }, undefined, RC_8_MHZ);
+});
+
+test('late lines: the rates are those of the CLKPS setting of the moment', async () => {
+  // The factory clock, CLKPS = 3; the program takes the divider off (2586Q 6.5.2).
+  const words = [
+    NOP, NOP, ldi(17, 1), sbi(T85.DDRB, 0),
+    ldi(16, 0x80), out(T85.CLKPR, 16), ldi(16, 0), out(T85.CLKPR, 16), ldi(17, 2), ldi(17, 2), LOOP,
+  ];
+  await withTiny85(words, (e, a) => {
+    e.avr_late_lines(a, 0, ALWAYS, ALWAYS);
+    e.avr_run(a, 1000);
+    assert.equal(e.avr_gpio_state(a, 0), 1);
+    for (let i = 0; i < 4; i++) e.avr_run(a, 1);
+    assert.equal(e.avr_clock_divider(a), 1);
+    assert.equal(e.avr_lines_lost(a), 0);
+    e.avr_run(a, 100);
+    assert.ok(e.avr_lines_lost(a) > 0);
+    assert.equal(reg(e, a, 17), 1);
+  });
+});
+
+/**
+ * For each seed the cycles until the first line is lost by a jump on itself with a NOP behind it, which
+ * reads 14 lines that have to rise in 2 cycles. `undefined`: a reset and no seed.
+ */
+const firstLosses = async (seeds, rising) => {
+  const waits = [];
+  await withTiny85([LOOP, NOP], (e, a) => {
+    e.avr_late_lines(a, 0, rising, 0);
+    for (const seed of seeds) {
+      e.avr_reset(a, 1);
+      if (seed !== undefined) e.avr_seed(a, seed);
+      const from = e.avr_cycles(a);
+      // No wait is longer than 36.8 times the mean, which is 2 cycles for 14 lines.
+      const longest = (36.8 * 2) / (14 * rising) + 4;
+      while (!e.avr_derailed(a) && e.avr_cycles(a) - from < longest) e.avr_run(a, 2);
+      assert.equal(e.avr_derailed(a), 1, `seed ${seed}`);
+      waits.push(e.avr_cycles(a) - from);
+    }
+  }, undefined, RC_8_MHZ);
+  return waits;
+};
+
+test('late lines: the same seed gives the same run, another one another', async () => {
+  const seeds = [1, 2, 3, 0, 0xffffffff];
+  const waits = await firstLosses([...seeds, ...seeds], 1e-4);
+  assert.deepEqual(waits.slice(0, 5), waits.slice(5));
+  assert.equal(new Set(waits).size, 5);
+});
+
+test('late lines: a reset leaves the chances where they are, a new chip begins like every other', async () => {
+  const waits = await firstLosses(Array(5).fill(undefined), 1e-4);
+  assert.equal(new Set(waits).size, 5);
+  assert.deepEqual(await firstLosses(Array(5).fill(undefined), 1e-4), waits);
+});
+
+test('late lines: the losses go on at the same rate after the first', async () => {
+  // NOP and MOV r31, r31 in turn all over the flash: 13 lines to rise in 2 cycles. With some of its ones
+  // gone MOV is still an instruction of registers alone, or none.
+  const MOV = 0x2fff;
+  assert.equal(ones(MOV), 13);
+  await withTiny85(Array.from({ length: 4096 }, (_, i) => (i % 2 ? MOV : NOP)), (e, a) => {
+    e.avr_late_lines(a, 0, ALWAYS, 0);
+    e.avr_run(a, 2);
+    assert.equal(e.avr_derailed(a), 1); // So that it goes round at the end of the flash.
+    e.avr_late_lines(a, 0, 1e-4, 0);
+    const [from, lost] = [e.avr_cycles(a), e.avr_lines_lost(a)];
+    while (e.avr_cycles(a) - from < 1e6) assert.ok(e.avr_run(a, 100_000) > 0);
+    // 650 expected, known to 1 / sqrt(650), 4 %.
+    const count = e.avr_lines_lost(a) - lost;
+    assert.ok(count > 550 && count < 750, `${count} lines`);
+  }, undefined, RC_8_MHZ);
+});
+
+test('late lines: a rate is the mean number of losses for one line and one read', async () => {
+  const count = 2000;
+  for (const rate of [1e-2, 1e-4]) {
+    const waits = await firstLosses(Array.from({ length: count }, (_, i) => i + 1), rate);
+    const mean = waits.reduce((sum, wait) => sum + wait, 0) / count;
+    const expected = 2 / (14 * rate);
+    // The mean of 2000 waits is known to 1 / sqrt(2000), 2.2 %.
+    assert.ok(Math.abs(mean / expected - 1) < 0.1, `${mean} cycles, not ${expected}`);
+  }
+});
+
+test('late lines: the ATmega chips do not know of them', async () => {
+  const { instance } = await WebAssembly.instantiate(wasm, {
+    env: { emscripten_notify_memory_growth() {} },
+    wasi_snapshot_preview1: { random_get: () => 0 },
+  });
+  const e = instance.exports;
+  e._initialize();
+  for (const device of [0, 1, 2]) {
+    const a = e.avr_new_device(device);
+    assert.equal(e.avr_late_lines(a, 0, ALWAYS, ALWAYS), 0);
+    assert.equal(e.avr_derailed(a), 0);
+    e.avr_delete(a);
+  }
+  const tiny = e.avr_new_device(3);
+  assert.equal(e.avr_late_lines(tiny, 8, 0, 0), 1);
+  assert.equal(e.avr_late_lines(tiny, 9, 0, 0), 0); // CLKPS above 8 is reserved.
+  e.avr_delete(tiny);
+});

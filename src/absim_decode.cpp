@@ -344,6 +344,25 @@ static void decode_instr(avr_instr_t& i, uint16_t w0, uint16_t w1)
     }
 }
 
+avr_instr_t atmega32u4_t::decode_words(uint16_t w0, uint16_t w1) const
+{
+    avr_instr_t decoded{};
+    decode_instr(decoded, w0, w1);
+    if(decoded.func == INSTR_JMP || decoded.func == INSTR_CALL)
+        decoded.word &= pc_mask();
+    // AVR25 (both tiny chips) has no JMP, CALL or multiply instructions
+    // (8126 and 2586Q instruction set summaries).
+    if(is_tiny() && (decoded.func == INSTR_JMP || decoded.func == INSTR_CALL ||
+        decoded.func == INSTR_MUL || decoded.func == INSTR_MULS ||
+        decoded.func == INSTR_MULSU || decoded.func == INSTR_FMUL ||
+        decoded.func == INSTR_FMULS || decoded.func == INSTR_FMULSU))
+        decoded.func = INSTR_UNKNOWN;
+    if(!is_2560() && (decoded.func == INSTR_ELPM || decoded.func == INSTR_EIJMP ||
+        decoded.func == INSTR_EICALL))
+        decoded.func = INSTR_UNKNOWN;
+    return decoded;
+}
+
 void atmega32u4_t::decode()
 {
     uint16_t w0, w1, lo, hi;
@@ -359,20 +378,7 @@ void atmega32u4_t::decode()
             hi = prog[i * 2 + 3];
             w1 = lo | (hi << 8);
         }
-        decode_instr(decoded_prog[i], w0, w1);
-        auto& decoded = decoded_prog[i];
-        if(decoded.func == INSTR_JMP || decoded.func == INSTR_CALL)
-            decoded.word &= pc_mask();
-        // AVR25 (both tiny chips) has no JMP, CALL or multiply instructions
-        // (8126 and 2586Q instruction set summaries).
-        if(is_tiny() && (decoded.func == INSTR_JMP || decoded.func == INSTR_CALL ||
-            decoded.func == INSTR_MUL || decoded.func == INSTR_MULS ||
-            decoded.func == INSTR_MULSU || decoded.func == INSTR_FMUL ||
-            decoded.func == INSTR_FMULS || decoded.func == INSTR_FMULSU))
-            decoded.func = INSTR_UNKNOWN;
-        if(!is_2560() && (decoded.func == INSTR_ELPM || decoded.func == INSTR_EIJMP ||
-            decoded.func == INSTR_EICALL))
-            decoded.func = INSTR_UNKNOWN;
+        decoded_prog[i] = decode_words(w0, w1);
     }
 
     // disassemble
